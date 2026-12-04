@@ -19,9 +19,10 @@ what's behind them. Write a new adapter and you get the whole UI for free.
 
 ## Status
 
-Three adapters ship today — **local folder**, **Immich** (self-hosted photo
-library), and **Navidrome** (music library low-star triage) — proving the
-framework works for filesystem and remote APIs. Email, database-row, and
+Four adapters ship today — **local folder**, **Immich** (self-hosted photo
+library), **Navidrome** (music library low-star triage), and **JSON queue**
+(any records another script exports) — proving the framework works for
+filesystem, remote APIs, and generated queues. Email, database-row, and
 other adapters are welcome as contributions; see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Features
@@ -152,6 +153,50 @@ Example `swipeanything.config.json`:
 `musicRoot` is optional. Without it, reject is playlist-only (nothing deleted
 from disk). With it mounted locally (NFS/SMB), reject can also move the file
 into the quarantine folder; Empty trash permanently deletes that folder.
+
+### JSON queue
+
+Review records produced by some other tool: ledger rows to re-categorize,
+emails to label, rows to approve. A JSON file supplies the cards and the
+actions; every decision is appended to a JSONL file. The adapter changes
+nothing else, so a separate script reads the decisions and applies them.
+
+```json
+{
+  "title": "Expense review",
+  "actions": [
+    { "id": "keep", "label": "Correct", "key": "ArrowRight", "direction": "right" },
+    { "id": "flag", "label": "Question", "key": "ArrowLeft", "direction": "left" },
+    { "id": "skip", "label": "Skip", "key": "ArrowDown", "direction": "down" },
+    { "id": "to-1", "label": "Office", "key": "1", "group": "organize" }
+  ],
+  "items": [
+    {
+      "id": "row-42",
+      "title": "2025-03-20 · $58.00 · Staples",
+      "subtitle": "uncategorized",
+      "meta": { "now": "Other" },
+      "text": "Card body shown in the preview area",
+      "details": [{ "label": "Receipt", "value": "receipts/staples.pdf" }]
+    }
+  ]
+}
+```
+
+Decisions land in `<queue>.decisions.jsonl` (or the path in settings), one
+`{ "ts", "id", "action" }` per line. Undo removes the line. With
+**Hide items that already have a decision** on (the default), a Rescan or
+a fresh export only shows what is left. Keys `ArrowUp`, `i` and space are
+reserved by the UI.
+
+To run a queue next to your normal session, point the server at its own
+config and session files:
+
+```bash
+SWIPEANYTHING_CONFIG_PATH=/path/review.config.json \
+SWIPEANYTHING_SESSION_PATH=/path/review.session.json \
+PORT=5758 npm start
+```
 
 ## How adapters work
 

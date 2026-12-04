@@ -3,12 +3,14 @@
 const { FolderAdapter } = require('./folder');
 const { ImmichAdapter } = require('./immich');
 const { NavidromeAdapter } = require('./navidrome');
+const { JsonQueueAdapter } = require('./json-queue');
 
 // Register new adapters here. See CONTRIBUTING.md for the full guide.
 const ADAPTERS = {
   [FolderAdapter.id]: FolderAdapter,
   [ImmichAdapter.id]: ImmichAdapter,
   [NavidromeAdapter.id]: NavidromeAdapter,
+  [JsonQueueAdapter.id]: JsonQueueAdapter,
 };
 
 function getAdapter(id) {
