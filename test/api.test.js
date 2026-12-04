@@ -151,3 +151,28 @@ test('GET /api/details/:itemId returns file metadata fields', async () => {
   assert.ok(body.fields.some((f) => f.label === 'Path'));
   assert.ok(body.fields.some((f) => f.label === 'Size'));
 });
+
+test('POST /api/filter narrows a json-queue session and persists the filter', async () => {
+  const queueFile = path.join(tmpRoot, 'queue.json');
+  fs.writeFileSync(queueFile, JSON.stringify({
+    actions: [{ id: 'keep', label: 'Keep', key: 'ArrowRight', direction: 'right' }],
+    items: [
+      { id: 'x1', title: 'apple', meta: { tier: 1 } },
+      { id: 'x2', title: 'banana', meta: { tier: 2 } },
+    ],
+  }));
+  const cfg = await api('/api/config', {
+    method: 'POST',
+    body: JSON.stringify({ adapter: 'json-queue', settings: { queueFile } }),
+  });
+  assert.equal(cfg.status, 200);
+  const filtered = await api('/api/filter', { method: 'POST', body: JSON.stringify({ filter: 'tier:2' }) });
+  assert.equal(filtered.status, 200);
+  assert.equal(filtered.body.total, 1);
+  assert.equal(filtered.body.current.id, 'x2');
+  assert.equal(filtered.body.ui.filter, 'tier:2');
+  const saved = JSON.parse(fs.readFileSync(process.env.SWIPEANYTHING_CONFIG_PATH, 'utf8'));
+  assert.equal(saved.settings.filter, 'tier:2');
+  const cleared = await api('/api/filter', { method: 'POST', body: JSON.stringify({ filter: '' }) });
+  assert.equal(cleared.body.total, 2);
+});

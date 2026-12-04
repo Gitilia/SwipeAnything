@@ -169,6 +169,22 @@ app.post('/api/rescan', async (req, res) => {
   }
 });
 
+// Adapters that report uiHints().supportsFilter read settings.filter in list().
+app.post('/api/filter', async (req, res) => {
+  const config = loadConfig();
+  if (!config) return res.status(409).json({ error: 'Not configured yet' });
+  const next = { ...config, settings: { ...(config.settings || {}), filter: String((req.body || {}).filter || '') } };
+  session = null;
+  try {
+    const s = await startSession(next);
+    saveConfig(next);
+    res.json(await queuePayload(s));
+  } catch (err) {
+    session = null;
+    res.status(400).json({ error: err.message });
+  }
+});
+
 app.get('/api/preview/:itemId', async (req, res) => {
   const s = await ensureSession().catch(() => null);
   if (!s) return res.status(409).end();

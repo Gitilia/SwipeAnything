@@ -100,3 +100,34 @@ test('init() rejects reserved or duplicate keys and missing items', async () => 
   await assert.rejects(new JsonQueueAdapter({ queueFile: noItems.file }).init(), /items/);
   for (const d of [reserved, dup, noItems]) fs.rmSync(d.dir, { recursive: true, force: true });
 });
+
+test('filter: words, key:value on meta, and -exclude', async () => {
+  const doc = {
+    actions: [],
+    filters: [{ label: 'Tier 1', query: 'tier:1' }],
+    items: [
+      { id: 'a', title: '2024-01-02 · Amazon cereal', meta: { tier: 1, now: 'Other' }, text: 'groceries' },
+      { id: 'b', title: '2025-03-04 · Lysolic', meta: { tier: 2, now: 'Levkin' } },
+      { id: 'c', title: '2024-05-06 · Coffee', meta: { tier: 3, now: 'Ilia-Expenses' } },
+    ],
+  };
+  const { dir, file } = makeQueue(doc);
+  const run = async (filter) => {
+    const adapter = new JsonQueueAdapter({ queueFile: file, filter });
+    await adapter.init();
+    return (await adapter.list()).map((i) => i.id);
+  };
+  assert.deepEqual(await run('tier:1'), ['a']);
+  assert.deepEqual(await run('now:levkin'), ['b']);
+  assert.deepEqual(await run('2024'), ['a', 'c']);
+  assert.deepEqual(await run('2024 -amazon'), ['c']);
+  assert.deepEqual(await run('title:lysolic'), ['b']);
+  assert.deepEqual(await run(''), ['a', 'b', 'c']);
+  const adapter = new JsonQueueAdapter({ queueFile: file, filter: 'tier:1' });
+  await adapter.init();
+  const hints = adapter.uiHints();
+  assert.equal(hints.supportsFilter, true);
+  assert.equal(hints.filter, 'tier:1');
+  assert.deepEqual(hints.filterPresets, [{ label: 'Tier 1', query: 'tier:1' }]);
+  fs.rmSync(dir, { recursive: true, force: true });
+});

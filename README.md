@@ -183,6 +183,15 @@ nothing else, so a separate script reads the decisions and applies them.
 }
 ```
 
+**Filter.** The filter bar (or the `filter` setting) narrows the queue.
+Terms are space-separated and all must match, case-insensitive: a plain
+word matches anywhere in the card, `key:value` matches a `meta` field (or
+`title` / `subtitle` / `text`), and `-term` excludes. A queue file can add
+a `"filters": [{ "label": "Tier 1", "query": "tier:1" }]` list, shown as
+presets. Other adapters can opt in by returning `supportsFilter` from
+`uiHints()` and reading `settings.filter` in `list()`; the server exposes
+`POST /api/filter`.
+
 Decisions land in `<queue>.decisions.jsonl` (or the path in settings), one
 `{ "ts", "id", "action" }` per line. Undo removes the line. With
 **Hide items that already have a decision** on (the default), a Rescan or

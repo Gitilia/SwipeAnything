@@ -22,6 +22,11 @@
   const shortcutsClose = document.getElementById('shortcutsClose');
   const shortcutListEl = document.getElementById('shortcutList');
   const liveRegionEl = document.getElementById('liveRegion');
+  const filterBarEl = document.getElementById('filterBar');
+  const filterInputEl = document.getElementById('filterInput');
+  const filterPresetsEl = document.getElementById('filterPresets');
+  const filterClearEl = document.getElementById('filterClear');
+  let presetsKey = '';
 
   const DRAG_THRESHOLD = 110;
   let state = null; // last /api/queue payload
@@ -655,11 +660,43 @@
       .join(' \u00b7 ');
     statsLineEl.textContent = `${state.reviewed}/${state.total} reviewed${countBits ? '  \u2014  ' + countBits : ''}`;
 
+    renderFilterBar();
+
     if (state.trashInfo && state.trashInfo.count > 0) {
       emptyTrashLink.hidden = false;
       emptyTrashLink.textContent = `Empty trash (${state.trashInfo.count})`;
     } else {
       emptyTrashLink.hidden = true;
+    }
+  }
+
+  function renderFilterBar() {
+    const ui = (state && state.ui) || {};
+    filterBarEl.hidden = !ui.supportsFilter;
+    if (!ui.supportsFilter) return;
+    if (document.activeElement !== filterInputEl) filterInputEl.value = ui.filter || '';
+    const presets = ui.filterPresets || [];
+    const key = JSON.stringify(presets);
+    if (key !== presetsKey) {
+      presetsKey = key;
+      filterPresetsEl.innerHTML = '<option value="">Presets</option>';
+      for (const p of presets) {
+        const opt = document.createElement('option');
+        opt.value = p.query;
+        opt.textContent = p.label;
+        filterPresetsEl.appendChild(opt);
+      }
+      filterPresetsEl.hidden = presets.length === 0;
+    }
+  }
+
+  async function applyFilter(query) {
+    try {
+      state = await api('/api/filter', { method: 'POST', body: JSON.stringify({ filter: query }) });
+      render();
+      announce(`Filter applied. ${state.total - state.reviewed} cards.`);
+    } catch (err) {
+      showError(err.message);
     }
   }
 
@@ -810,6 +847,23 @@
     }
   });
 
+  filterBarEl.addEventListener('submit', (e) => {
+    e.preventDefault();
+    filterInputEl.blur();
+    applyFilter(filterInputEl.value.trim());
+  });
+  filterPresetsEl.addEventListener('change', () => {
+    if (!filterPresetsEl.value && filterPresetsEl.selectedIndex === 0) return;
+    filterInputEl.value = filterPresetsEl.value;
+    filterPresetsEl.selectedIndex = 0;
+    filterPresetsEl.blur();
+    applyFilter(filterInputEl.value.trim());
+  });
+  filterClearEl.addEventListener('click', () => {
+    filterInputEl.value = '';
+    applyFilter('');
+  });
+
   shortcutsLink.addEventListener('click', () => {
     toggleShortcuts();
   });
@@ -844,6 +898,12 @@
   });
 
   document.addEventListener('keydown', (e) => {
+    // Typing in the filter box (or any field) must not trigger card actions.
+    const tag = e.target && e.target.tagName;
+    if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') {
+      if (e.key === 'Escape') e.target.blur();
+      return;
+    }
     // Shift+? (Shift+/ on most keyboards) toggles shortcuts help
     if (e.key === '?' || (e.shiftKey && e.key === '/')) {
       e.preventDefault();

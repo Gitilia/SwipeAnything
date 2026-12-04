@@ -58,6 +58,13 @@ class JsonQueueAdapter extends Adapter {
       type: 'checkbox',
       default: true,
     },
+    {
+      key: 'filter',
+      label: 'Filter (words, key:value on meta, -word to exclude)',
+      type: 'text',
+      required: false,
+      placeholder: 'tier:1 now:Other -groceries',
+    },
   ];
 
   static actions = DEFAULT_ACTIONS;
@@ -69,6 +76,7 @@ class JsonQueueAdapter extends Adapter {
       ? path.resolve(String(settings.decisionsFile))
       : this.queueFile.replace(/\.json$/i, '') + '.decisions.jsonl';
     this.hideDecided = settings.hideDecided !== false;
+    this.filter = String(settings.filter || '').trim();
     this._doc = null;
     this._byId = new Map();
   }
@@ -136,12 +144,14 @@ class JsonQueueAdapter extends Adapter {
 
   async list() {
     const decided = this.hideDecided ? await this.readDecisions() : new Map();
+    const match = compileFilter(this.filter);
     const items = [];
     for (const raw of this._doc.items) {
       if (!raw || raw.id == null) continue;
       const id = String(raw.id);
       this._byId.set(id, raw);
       if (decided.has(id)) continue;
+      if (!match(raw)) continue;
       items.push({
         id,
         title: String(raw.title || id),
@@ -203,13 +213,55 @@ class JsonQueueAdapter extends Adapter {
   }
 
   uiHints() {
-    return { supportsDetails: true };
+    const presets = this._doc && Array.isArray(this._doc.filters) ? this._doc.filters : [];
+    return {
+      supportsDetails: true,
+      supportsFilter: true,
+      filter: this.filter,
+      filterPresets: presets.filter((f) => f && f.label && typeof f.query === 'string'),
+    };
   }
 
   describeSource() {
     const label = this._doc && this._doc.title ? this._doc.title : path.basename(this.queueFile);
-    return `${label} (JSON queue)`;
+    return `${label} (JSON queue)${this.filter ? ` · filter: ${this.filter}` : ''}`;
   }
 }
 
-module.exports = { JsonQueueAdapter, DEFAULT_ACTIONS };
+/**
+ * Filter syntax: space-separated terms, all must match.
+ *   word        anywhere in title, subtitle, text or meta values
+ *   key:value   meta[key] contains value (title/subtitle/text also work as keys)
+ *   -term       excludes cards matching term (either form)
+ * Matching is case-insensitive.
+ */
+function compileFilter(query) {
+  const terms = String(query || '')
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((t) => {
+      const negate = t.startsWith('-') && t.length > 1;
+      const body = negate ? t.slice(1) : t;
+      const idx = body.indexOf(':');
+      return idx > 0 ? { negate, key: body.slice(0, idx), value: body.slice(idx + 1) } : { negate, value: body };
+    });
+  if (!terms.length) return () => true;
+  return (raw) => {
+    const meta = raw.meta && typeof raw.meta === 'object' ? raw.meta : {};
+    const fields = { title: raw.title, subtitle: raw.subtitle, text: raw.text };
+    const hay = [raw.title, raw.subtitle, raw.text, ...Object.values(meta)].map((v) => String(v ?? '')).join('\n').toLowerCase();
+    return terms.every((t) => {
+      let hit;
+      if (t.key) {
+        const source = Object.prototype.hasOwnProperty.call(meta, t.key) ? meta[t.key] : fields[t.key];
+        hit = source != null ? String(source).toLowerCase().includes(t.value) : hay.includes(`${t.key}:${t.value}`);
+      } else {
+        hit = hay.includes(t.value);
+      }
+      return t.negate ? !hit : hit;
+    });
+  };
+}
+
+module.exports = { JsonQueueAdapter, DEFAULT_ACTIONS, compileFilter };
