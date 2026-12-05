@@ -2,6 +2,10 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('fs');
+const fsp = fs.promises;
+const os = require('os');
+const path = require('path');
 const { NavidromeAdapter, REJECT_PLAYLIST, formatDuration } = require('../adapters/navidrome');
 
 async function withMockFetch(handler, fn) {
@@ -260,6 +264,188 @@ test('streamPreview requests Subsonic stream.view for the song id', async () => 
       });
       const handled = await adapter.streamPreview('abc', { set() {} });
       assert.equal(handled, false);
+    }
+  );
+});
+
+async function withTempDir(fn) {
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'swipe-navidrome-test-'));
+  try {
+    await fn(dir);
+  } finally {
+    await fsp.rm(dir, { recursive: true, force: true });
+  }
+}
+
+test('_quarantineFile rejects .. traversal, absolute paths, and escaping symlinks', async () => {
+  await withTempDir(async (baseDir) => {
+    const musicRoot = path.join(baseDir, 'music');
+    const outsideFile = path.join(baseDir, 'outside.mp3');
+    const validFile = path.join(musicRoot, 'Artist', 'track.mp3');
+    const symlinkFile = path.join(musicRoot, 'escape-link.mp3');
+
+    await fsp.mkdir(path.dirname(validFile), { recursive: true });
+    await fsp.writeFile(outsideFile, 'outside-data');
+    await fsp.writeFile(validFile, 'valid-data');
+    await fsp.symlink(outsideFile, symlinkFile);
+
+    const adapter = new NavidromeAdapter({
+      serverUrl: 'https://navi.example.com',
+      username: 'u',
+      password: 'p',
+      musicRoot,
+    });
+
+    await assert.rejects(
+      () => adapter._quarantineFile({ id: '1', path: '../outside.mp3' }),
+      /outside music root/i
+    );
+    await assert.rejects(
+      () => adapter._quarantineFile({ id: '2', path: 'Artist/../../outside.mp3' }),
+      /outside music root/i
+    );
+    await assert.rejects(
+      () => adapter._quarantineFile({ id: '3', path: outsideFile }),
+      /outside music root/i
+    );
+    await assert.rejects(
+      () => adapter._quarantineFile({ id: '4', path: 'escape-link.mp3' }),
+      /outside music root/i
+    );
+    assert.equal(fs.existsSync(outsideFile), true);
+    assert.equal(fs.existsSync(symlinkFile), true);
+
+    // Valid relative path inside musicRoot still quarantines cleanly
+    const move = await adapter._quarantineFile({ id: '5', path: 'Artist/track.mp3' });
+    assert.ok(move);
+    assert.equal(fs.existsSync(validFile), false);
+    assert.equal(fs.existsSync(move.dest), true);
+  });
+});
+
+test('applyAction("reject") quarantines before playlist add and does not orphan on failure', async () => {
+  await withTempDir(async (baseDir) => {
+    const musicRoot = path.join(baseDir, 'music');
+    const outsideFile = path.join(baseDir, 'outside.mp3');
+    await fsp.mkdir(musicRoot, { recursive: true });
+    await fsp.writeFile(outsideFile, 'outside-data');
+
+    await withMockFetch(
+      (url) => {
+        if (url.endsWith('/api/playlist')) return jsonResponse([{ id: 'pl-reject', name: REJECT_PLAYLIST }]);
+        if (url.includes('/rest/updatePlaylist.view')) {
+          return jsonResponse({ 'subsonic-response': { status: 'ok' } });
+        }
+        return jsonResponse({}, false, 404);
+      },
+      async (calls) => {
+        const adapter = new NavidromeAdapter({
+          serverUrl: 'https://navi.example.com',
+          username: 'u',
+          password: 'p',
+          musicRoot,
+        });
+        adapter._token = 't';
+        adapter._rejectPlaylistId = 'pl-reject';
+        adapter._byId.set('s-bad', { id: 's-bad', path: '../outside.mp3' });
+
+        await assert.rejects(() => adapter.applyAction({ id: 's-bad' }, 'reject'), /outside music root/i);
+        assert.equal(
+          calls.some((c) => c.url.includes('updatePlaylist.view')),
+          false,
+          'playlist must not be updated when quarantine fails'
+        );
+      }
+    );
+  });
+});
+
+test('applyAction("reject") rolls back quarantined file if playlist add fails', async () => {
+  await withTempDir(async (baseDir) => {
+    const musicRoot = path.join(baseDir, 'music');
+    const songFile = path.join(musicRoot, 'Album', 'song.mp3');
+    await fsp.mkdir(path.dirname(songFile), { recursive: true });
+    await fsp.writeFile(songFile, 'audio-bytes');
+
+    await withMockFetch(
+      (url) => {
+        if (url.endsWith('/api/playlist')) return jsonResponse([{ id: 'pl-reject', name: REJECT_PLAYLIST }]);
+        if (url.includes('/rest/updatePlaylist.view')) {
+          return jsonResponse({ error: 'boom' }, false, 500);
+        }
+        return jsonResponse({}, false, 404);
+      },
+      async () => {
+        const adapter = new NavidromeAdapter({
+          serverUrl: 'https://navi.example.com',
+          username: 'u',
+          password: 'p',
+          musicRoot,
+        });
+        adapter._token = 't';
+        adapter._rejectPlaylistId = 'pl-reject';
+        adapter._byId.set('s1', { id: 's1', path: 'Album/song.mp3' });
+
+        await assert.rejects(() => adapter.applyAction({ id: 's1' }, 'reject'), /500/);
+        assert.equal(fs.existsSync(songFile), true, 'song file should be restored on playlist failure');
+        assert.equal(
+          fs.existsSync(path.join(musicRoot, '.swipe-music-trash', 'Album', 'song.mp3')),
+          false
+        );
+      }
+    );
+  });
+});
+
+test('constructor rejects unsafe trashDirName values (., .., slashes)', () => {
+  for (const bad of ['.', '..', './', '../trash', 'a/b', 'a\\b']) {
+    assert.throws(
+      () =>
+        new NavidromeAdapter({
+          serverUrl: 'https://navi.example.com',
+          username: 'u',
+          password: 'p',
+          trashDirName: bad,
+        }),
+      /Invalid quarantine folder name/i,
+      `expected "${bad}" to be rejected`
+    );
+  }
+
+  const defaulted = new NavidromeAdapter({
+    serverUrl: 'https://navi.example.com',
+    username: 'u',
+    password: 'p',
+    trashDirName: '   ',
+  });
+  assert.equal(defaulted.trashDirName, '.swipe-music-trash');
+});
+
+test('_api retries 401 once and then surfaces error instead of looping', async () => {
+  let loginCalls = 0;
+  let apiCalls = 0;
+  await withMockFetch(
+    (url) => {
+      if (url.endsWith('/auth/login')) {
+        loginCalls += 1;
+        return jsonResponse({ token: `tok-${loginCalls}` });
+      }
+      if (url.endsWith('/api/playlist')) {
+        apiCalls += 1;
+        return jsonResponse({ error: 'unauthorized' }, false, 401);
+      }
+      return jsonResponse({}, false, 404);
+    },
+    async () => {
+      const adapter = new NavidromeAdapter({
+        serverUrl: 'https://navi.example.com',
+        username: 'u',
+        password: 'p',
+      });
+      adapter._token = 'stale';
+      await assert.rejects(() => adapter._api('/api/playlist'), /401/);
+      assert.equal(loginCalls, 1);
+      assert.equal(apiCalls, 2);
     }
   );
 });

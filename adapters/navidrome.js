@@ -9,6 +9,26 @@ const { Adapter } = require('./base');
 
 const REJECT_PLAYLIST = 'Swipe Rejected (low stars)';
 
+/** Validate and normalize a single-segment quarantine directory name. */
+function normalizeTrashDirName(raw) {
+  const trimmed = raw == null ? '' : String(raw).trim();
+  if (!trimmed) return '.swipe-music-trash';
+  if (
+    trimmed === '.' ||
+    trimmed === '..' ||
+    /[/\\\0]/.test(trimmed) ||
+    path.basename(trimmed) !== trimmed
+  ) {
+    throw new Error(`Invalid quarantine folder name: ${trimmed}`);
+  }
+  return trimmed;
+}
+
+/** Return dir with a single trailing path separator for prefix containment checks. */
+function withTrailingSep(dir) {
+  return dir.endsWith(path.sep) ? dir : dir + path.sep;
+}
+
 /** Format seconds as m:ss (or h:mm:ss when ≥ 1 hour). */
 function formatDuration(seconds) {
   const total = Math.max(0, Math.round(Number(seconds) || 0));
@@ -112,7 +132,7 @@ class NavidromeAdapter extends Adapter {
     this.includeUnderSeconds = Number(settings.includeUnderSeconds) > 0 ? Number(settings.includeUnderSeconds) : 0;
     this.take = Number(settings.take) > 0 ? Number(settings.take) : 150;
     this.musicRoot = settings.musicRoot ? path.resolve(String(settings.musicRoot)) : '';
-    this.trashDirName = String(settings.trashDirName || '.swipe-music-trash').replace(/[/\\]/g, '') || '.swipe-music-trash';
+    this.trashDirName = normalizeTrashDirName(settings.trashDirName);
     this._token = null;
     this._rejectPlaylistId = null;
     this._byId = new Map();
@@ -147,7 +167,7 @@ class NavidromeAdapter extends Adapter {
     return this._token;
   }
 
-  async _api(pathname, options = {}) {
+  async _api(pathname, options = {}, _retried = false) {
     if (!this._token) await this._login();
     const url = `${this.serverUrl}${pathname}`;
     let res;
@@ -163,10 +183,10 @@ class NavidromeAdapter extends Adapter {
     } catch (err) {
       throw new Error(`Navidrome request failed: ${err.message}`);
     }
-    if (res.status === 401) {
+    if (res.status === 401 && !_retried) {
       this._token = null;
       await this._login();
-      return this._api(pathname, options);
+      return this._api(pathname, options, true);
     }
     if (!res.ok) {
       const body = await res.text().catch(() => '');
@@ -469,14 +489,31 @@ class NavidromeAdapter extends Adapter {
 
   async _quarantineFile(song) {
     if (!this.musicRoot || !song.path) return null;
-    const src = path.join(this.musicRoot, song.path);
+    const rawPath = String(song.path);
+    if (path.isAbsolute(rawPath)) {
+      throw new Error(`Refusing to quarantine path outside music root: ${rawPath}`);
+    }
+    const musicRootWithSep = withTrailingSep(this.musicRoot);
+    const src = path.resolve(this.musicRoot, rawPath);
+    if (!src.startsWith(musicRootWithSep)) {
+      throw new Error(`Refusing to quarantine path outside music root: ${rawPath}`);
+    }
     try {
       await fsp.access(src);
     } catch {
       return null;
     }
-    const trashRoot = path.join(this.musicRoot, this.trashDirName);
-    const dest = path.join(trashRoot, song.path);
+    const realRoot = await fsp.realpath(this.musicRoot);
+    const realSrc = await fsp.realpath(src);
+    if (!realSrc.startsWith(withTrailingSep(realRoot))) {
+      throw new Error(`Refusing to quarantine path outside music root: ${rawPath}`);
+    }
+    const trashRoot = path.resolve(this.musicRoot, this.trashDirName);
+    const relPath = path.relative(this.musicRoot, src);
+    const dest = path.resolve(trashRoot, relPath);
+    if (!dest.startsWith(withTrailingSep(trashRoot))) {
+      throw new Error(`Refusing to quarantine path outside trash folder: ${rawPath}`);
+    }
     await fsp.mkdir(path.dirname(dest), { recursive: true });
     await fsp.rename(src, dest);
     return { src, dest };
@@ -508,8 +545,15 @@ class NavidromeAdapter extends Adapter {
       return { type: 'rate', songId: item.id, prev, next: 5 };
     }
     if (actionId === 'reject') {
-      await this._addToRejectPlaylist(item.id);
       const move = await this._quarantineFile(song);
+      try {
+        await this._addToRejectPlaylist(item.id);
+      } catch (err) {
+        if (move) {
+          await this._restoreFile(move).catch(() => {});
+        }
+        throw err;
+      }
       return { type: 'reject', songId: item.id, move };
     }
     return null;
@@ -559,7 +603,10 @@ class NavidromeAdapter extends Adapter {
     if (!this.musicRoot) {
       throw new Error('Set a local music root to permanently delete quarantined files. Reject playlist entries are cleared in Navidrome.');
     }
-    const trashRoot = path.join(this.musicRoot, this.trashDirName);
+    const trashRoot = path.resolve(this.musicRoot, this.trashDirName);
+    if (trashRoot === this.musicRoot || !trashRoot.startsWith(withTrailingSep(this.musicRoot))) {
+      throw new Error('Refusing to empty trash outside music root');
+    }
     await fsp.rm(trashRoot, { recursive: true, force: true });
     await fsp.mkdir(trashRoot, { recursive: true });
   }

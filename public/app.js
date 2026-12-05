@@ -637,7 +637,12 @@
     for (const action of organizeActions || []) {
       const row = document.createElement('div');
       row.dataset.organizeShortcut = '1';
-      row.innerHTML = `<dt>${action.key}</dt><dd>Move to ${action.label}</dd>`;
+      const dt = document.createElement('dt');
+      dt.textContent = action.key;
+      const dd = document.createElement('dd');
+      dd.textContent = `Move to ${action.label}`;
+      row.appendChild(dt);
+      row.appendChild(dd);
       shortcutListEl.appendChild(row);
     }
   }
@@ -669,11 +674,18 @@
     if (!state.current) {
       const empty = document.createElement('div');
       empty.className = 'empty-state';
+      empty.appendChild(document.createTextNode(`All done. ${state.total} item(s) reviewed.`));
+      const summary = document.createElement('div');
+      summary.className = 'summary';
       const labels = Object.fromEntries((state.actions || []).map((a) => [a.id, a.label]));
-      const countBits = Object.entries(state.counts || {})
-        .map(([id, n]) => `<strong>${n}</strong> ${labels[id] || id}`)
-        .join(' &nbsp;&nbsp; ');
-      empty.innerHTML = `All done. ${state.total} item(s) reviewed.<div class="summary">${countBits}</div>`;
+      Object.entries(state.counts || {}).forEach(([id, n], idx) => {
+        if (idx > 0) summary.appendChild(document.createTextNode(' \u00a0\u00a0 '));
+        const strong = document.createElement('strong');
+        strong.textContent = String(n);
+        summary.appendChild(strong);
+        summary.appendChild(document.createTextNode(` ${labels[id] || id}`));
+      });
+      empty.appendChild(summary);
       deckEl.appendChild(empty);
       renderActionsRow([]);
       closeDetailsPanel({ silent: true });
@@ -704,7 +716,12 @@
   }
 
   function showError(message) {
-    deckEl.innerHTML = `<div class="error-state" role="alert">${message}</div>`;
+    deckEl.textContent = '';
+    const el = document.createElement('div');
+    el.className = 'error-state';
+    el.setAttribute('role', 'alert');
+    el.textContent = message;
+    deckEl.appendChild(el);
   }
 
   function getFocusable(container) {
