@@ -22,6 +22,12 @@
     </div>
   </header>
   <div class="source-label" id="sourceLabel"></div>
+  <form class="filter-bar" id="filterBar" hidden>
+    <input type="search" id="filterInput" placeholder="Filter: words, key:value, -exclude" aria-label="Filter cards" autocomplete="off">
+    <select id="filterPresets" aria-label="Filter presets"><option value="">Presets</option></select>
+    <button type="submit" class="icon-link">Apply</button>
+    <button type="button" class="icon-link" id="filterClear">Clear</button>
+  </form>
   <div class="progress-track">
     <div class="progress-fill" id="progressFill" role="progressbar" aria-label="Review progress" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0" style="width:0%"></div>
   </div>

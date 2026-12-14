@@ -6,6 +6,14 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- **JSON queue adapter** (`adapters/json-queue.js`): cards and actions come
+  from a JSON file another script writes; decisions append to a JSONL file
+  (undo removes the line, decided items are hidden on Rescan). Text cards
+  are served with `Cache-Control: no-store` so a re-export shows fresh text.
+- **Filter bar** for adapters that report `supportsFilter` (JSON queue does):
+  words, `key:value` on meta, `-exclude`, plus presets from the queue file.
+  `POST /api/filter` saves the filter and restarts the session. Keyboard
+  shortcuts are ignored while typing in a field.
 - **Navidrome adapter** (`adapters/navidrome.js`): swipe low-rated tracks
   (0–2★ by default). Keep / keys `3`–`5` set stars; Reject adds songs to
   playlist **Swipe Rejected (low stars)** (optional local quarantine when
