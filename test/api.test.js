@@ -116,6 +116,18 @@ test('full flow: configure, queue, keep, reject, undo, empty-trash', async () =>
   assert.equal(emptied.body.trashInfo.count, 0);
 });
 
+test('POST /api/rescan preserves kept items after another item was rejected/deleted', async () => {
+  // a.txt was kept and b.txt was rejected+emptied in the previous test.
+  // Adding c.txt and rescanning must resume at c.txt without re-showing a.txt.
+  fs.writeFileSync(path.join(folderDir, 'c.txt'), 'C');
+  const rescanned = await api('/api/rescan', { method: 'POST' });
+  assert.equal(rescanned.status, 200);
+  assert.equal(rescanned.body.total, 2);
+  assert.equal(rescanned.body.reviewed, 1);
+  assert.equal(rescanned.body.counts.keep, 1);
+  assert.equal(rescanned.body.current.title, 'c.txt');
+});
+
 test('POST /api/action with a stale itemId is rejected', async () => {
   await api('/api/rescan', { method: 'POST' });
   const { status, body } = await api('/api/action', {
