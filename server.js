@@ -16,7 +16,7 @@ const SESSION_PATH = process.env.SWIPEANYTHING_SESSION_PATH || path.join(__dirna
 app.use(express.json());
 app.use(express.static(path.join(__dirname, 'public')));
 
-/** @type {{ adapterId: string, adapter: import('./adapters/base').Adapter, queue: any[], index: number, history: any[], configSignature: string } | null} */
+/** @type {{ adapterId: string, adapter: import('./adapters/base').Adapter, queue: any[], index: number, history: any[], decisions: Record<string, string>, configSignature: string, sessionKey: string } | null} */
 let session = null;
 
 function loadConfig() {
@@ -32,26 +32,57 @@ function saveConfig(config) {
   fs.writeFileSync(CONFIG_PATH, JSON.stringify(config, null, 2));
 }
 
-function loadSavedSession() {
-  if (!fs.existsSync(SESSION_PATH)) return null;
-  try {
-    return JSON.parse(fs.readFileSync(SESSION_PATH, 'utf8'));
-  } catch {
-    return null;
+function sessionKeyFor(config) {
+  if (config && config.adapter === 'folder') {
+    const s = config.settings || {};
+    return JSON.stringify({
+      adapter: 'folder',
+      folderPath: path.resolve(s.folderPath || '.'),
+      recursive: Boolean(s.recursive),
+      extensions: String(s.extensions || '')
+        .split(',')
+        .map((e) => e.trim().toLowerCase())
+        .filter(Boolean)
+        .sort(),
+    });
   }
+  return JSON.stringify(config);
+}
+
+function readSessionStore() {
+  if (!fs.existsSync(SESSION_PATH)) return { version: 2, sessions: {} };
+  try {
+    const raw = JSON.parse(fs.readFileSync(SESSION_PATH, 'utf8'));
+    if (raw && raw.version === 2 && raw.sessions && typeof raw.sessions === 'object') {
+      return raw;
+    }
+    if (raw && typeof raw.configSignature === 'string') {
+      return { version: 2, sessions: { [raw.configSignature]: raw } };
+    }
+  } catch {
+    // ignore corrupt session file
+  }
+  return { version: 2, sessions: {} };
+}
+
+function loadSavedSession(sessionKey, configSignature) {
+  const store = readSessionStore();
+  return store.sessions[sessionKey] || store.sessions[configSignature] || null;
 }
 
 function persistSession(s) {
   try {
-    fs.writeFileSync(
-      SESSION_PATH,
-      JSON.stringify({
-        configSignature: s.configSignature,
-        itemIds: s.queue.map((item) => item.id),
-        index: s.index,
-        history: s.history,
-      })
-    );
+    const store = readSessionStore();
+    store.sessions[s.sessionKey] = {
+      configSignature: s.configSignature,
+      itemIds: s.queue.map((item) => item.id),
+      index: s.index,
+      history: s.history,
+      decisions: s.decisions,
+    };
+    const tmpPath = `${SESSION_PATH}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(store));
+    fs.renameSync(tmpPath, SESSION_PATH);
   } catch {
     // best-effort; a failed write just means we won't resume after a restart
   }
@@ -61,6 +92,23 @@ function arraysEqual(a, b) {
   return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((v, i) => v === b[i]);
 }
 
+function collectSavedDecisions(saved) {
+  const decisions = {};
+  if (saved && saved.decisions && typeof saved.decisions === 'object') {
+    for (const [id, actionId] of Object.entries(saved.decisions)) {
+      if (typeof actionId === 'string') decisions[id] = actionId;
+    }
+  }
+  if (saved && Array.isArray(saved.history)) {
+    for (const entry of saved.history) {
+      if (entry && entry.item && entry.item.id && typeof entry.actionId === 'string') {
+        decisions[entry.item.id] = entry.actionId;
+      }
+    }
+  }
+  return decisions;
+}
+
 async function startSession(config) {
   const AdapterClass = getAdapter(config.adapter);
   if (!AdapterClass) throw new Error(`Unknown adapter: ${config.adapter}`);
@@ -68,17 +116,48 @@ async function startSession(config) {
   await adapter.init();
   const queue = await adapter.list();
   const configSignature = JSON.stringify(config);
+  const sessionKey = sessionKeyFor(config);
 
-  session = { adapterId: config.adapter, adapter, queue, index: 0, history: [], configSignature };
+  session = {
+    adapterId: config.adapter,
+    adapter,
+    queue,
+    index: 0,
+    history: [],
+    decisions: {},
+    configSignature,
+    sessionKey,
+  };
 
-  // Resume progress if this is the same config reviewing the same items as
-  // last time the server ran (e.g. after a restart, or a Rescan that found
-  // no changes). If the item set changed, this naturally falls through to
-  // a fresh session instead.
-  const saved = loadSavedSession();
-  if (saved && saved.configSignature === configSignature && arraysEqual(saved.itemIds, queue.map((i) => i.id))) {
-    session.index = saved.index;
-    session.history = saved.history;
+  // Resume progress for this source across restarts and rescans. When the
+  // item list is unchanged, restore the exact cursor and undo stack. When
+  // items disappeared (e.g. rejected to trash or moved to organize folders)
+  // or new items appeared, keep every prior non-skip decision ahead of the
+  // cursor so already-kept items are never re-shown.
+  const saved = loadSavedSession(sessionKey, configSignature);
+  if (saved) {
+    const savedDecisions = collectSavedDecisions(saved);
+    const currentIds = queue.map((i) => i.id);
+    if (arraysEqual(saved.itemIds, currentIds)) {
+      session.index = Math.min(Math.max(0, Number(saved.index) || 0), queue.length);
+      session.history = Array.isArray(saved.history) ? saved.history : [];
+      session.decisions = savedDecisions;
+    } else if (Object.keys(savedDecisions).length > 0) {
+      const reviewed = [];
+      const unreviewed = [];
+      for (const item of queue) {
+        const decision = savedDecisions[item.id];
+        if (decision && decision !== 'skip') {
+          reviewed.push(item);
+        } else {
+          unreviewed.push(item);
+        }
+      }
+      session.queue = [...reviewed, ...unreviewed];
+      session.index = reviewed.length;
+      session.history = [];
+      session.decisions = savedDecisions;
+    }
   }
 
   persistSession(session);
@@ -95,7 +174,17 @@ async function ensureSession() {
 async function queuePayload(s) {
   const remaining = s.queue.slice(s.index);
   const counts = {};
-  for (const entry of s.history) counts[entry.actionId] = (counts[entry.actionId] || 0) + 1;
+  const historyIds = new Set();
+  for (const entry of s.history) {
+    counts[entry.actionId] = (counts[entry.actionId] || 0) + 1;
+    if (entry.item && entry.item.id) historyIds.add(entry.item.id);
+  }
+  for (let i = 0; i < s.index; i += 1) {
+    const item = s.queue[i];
+    if (!item || historyIds.has(item.id)) continue;
+    const actionId = s.decisions && s.decisions[item.id];
+    if (actionId) counts[actionId] = (counts[actionId] || 0) + 1;
+  }
   const trashInfo = await s.adapter.describeTrash().catch(() => null);
   return {
     adapterId: s.adapterId,
@@ -258,6 +347,7 @@ app.post('/api/action', async (req, res) => {
     return res.status(400).json({ error: err.message });
   }
   s.history.push({ index: s.index, item, actionId, record: record || null });
+  s.decisions[item.id] = actionId;
   s.index += 1;
   persistSession(s);
   res.json(await queuePayload(s));
@@ -274,6 +364,12 @@ app.post('/api/undo', async (req, res) => {
     // put the history entry back so the user doesn't lose track of it
     s.history.push(entry);
     return res.status(400).json({ error: err.message });
+  }
+  const prev = [...s.history].reverse().find((h) => h.item && h.item.id === entry.item.id);
+  if (prev) {
+    s.decisions[entry.item.id] = prev.actionId;
+  } else {
+    delete s.decisions[entry.item.id];
   }
   s.index = entry.index;
   persistSession(s);
