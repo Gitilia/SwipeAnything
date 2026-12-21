@@ -314,7 +314,7 @@
         fetch(src)
           .then((r) => r.text())
           .then((text) => {
-            pre.textContent = text.slice(0, 2000);
+            pre.textContent = text.slice(0, 4000);
           })
           .catch(() => {
             pre.textContent = '(preview unavailable)';

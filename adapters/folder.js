@@ -7,6 +7,7 @@ const { Adapter } = require('./base');
 const { getThumbnail } = require('../lib/thumbnails');
 const { collectFileDetails } = require('../lib/file-details');
 const { listZipEntries, formatZipListing } = require('../lib/zip-list');
+const { OFFICE_EXT, extractOfficePreview } = require('../lib/office-preview');
 const { execFile } = require('child_process');
 const { promisify } = require('util');
 
@@ -59,7 +60,7 @@ function previewTypeFor(filePath) {
   if (VIDEO_EXT.has(ext)) return 'video';
   if (PDF_EXT.has(ext)) return 'pdf';
   if (ZIP_EXT.has(ext)) return 'archive';
-  if (TEXT_EXT.has(ext)) return 'text';
+  if (TEXT_EXT.has(ext) || OFFICE_EXT.has(ext)) return 'text';
   return 'none';
 }
 
@@ -273,6 +274,19 @@ class FolderAdapter extends Adapter {
       } catch (err) {
         res.type('text/plain; charset=utf-8');
         res.status(200).send(`(could not list zip: ${err.message})`);
+        return true;
+      }
+    }
+
+    if (OFFICE_EXT.has(extOf(abs))) {
+      try {
+        const text = await extractOfficePreview(abs);
+        res.type('text/plain; charset=utf-8');
+        res.send(text || `(no readable text found in .${extOf(abs)} file)`);
+        return true;
+      } catch (err) {
+        res.type('text/plain; charset=utf-8');
+        res.status(200).send(`(could not preview .${extOf(abs)}: ${err.message})`);
         return true;
       }
     }

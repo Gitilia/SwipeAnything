@@ -57,6 +57,7 @@ test('list() sets previewType for video, audio, csv, pdf, raw, and unknown binar
   fs.writeFileSync(path.join(dir, 'bundle.zip'), 'PK\x03\x04');
   fs.writeFileSync(path.join(dir, 'sheet.xlsx'), 'PK\x03\x04-not-really-xlsx');
   fs.writeFileSync(path.join(dir, 'photo.webp'), 'fake-webp');
+  fs.writeFileSync(path.join(dir, 'blob.bin'), 'unknown-binary');
 
   const adapter = new FolderAdapter({ folderPath: dir, extensions: '' });
   await adapter.init();
@@ -71,8 +72,8 @@ test('list() sets previewType for video, audio, csv, pdf, raw, and unknown binar
   assert.equal(byTitle['shot.CR2'], 'image');
   assert.equal(byTitle['bundle.zip'], 'archive');
   assert.equal(byTitle['photo.webp'], 'image');
-  // Excel is a zip container — no in-browser preview yet (generic card).
-  assert.equal(byTitle['sheet.xlsx'], 'none');
+  assert.equal(byTitle['sheet.xlsx'], 'text');
+  assert.equal(byTitle['blob.bin'], 'none');
 
   fs.rmSync(dir, { recursive: true, force: true });
 });
