@@ -13,7 +13,9 @@ const { promisify } = require('util');
 
 const execFileAsync = promisify(execFile);
 
-const IMAGE_EXT = new Set(['jpg', 'jpeg', 'png', 'gif', 'webp', 'heic', 'heif', 'bmp', 'svg', 'tiff', 'tif', 'avif']);
+const IMAGE_EXT = new Set([
+  'jpg', 'jpeg', 'png', 'gif', 'webp', 'heic', 'heif', 'bmp', 'svg', 'tiff', 'tif', 'avif', 'ico',
+]);
 const RAW_EXT = new Set([
   'dng',
   'cr2',
@@ -33,11 +35,33 @@ const RAW_EXT = new Set([
   'rwl',
   'srw',
 ]);
-const AUDIO_EXT = new Set(['mp3', 'wav', 'flac', 'm4a', 'ogg', 'aac']);
-const VIDEO_EXT = new Set(['mp4', 'mov', 'webm', 'mkv', 'avi', 'm4v']);
+// Formats browsers can't render natively, but macOS Quick Look generates PNG
+// thumbnails for (Apple iWork, ODF spreadsheets/decks, design files, ebooks).
+const QL_PREVIEW_EXT = new Set([
+  'pages', 'numbers', 'key', 'ods', 'odp',
+  'psd', 'ai', 'eps', 'jp2', 'jxl',
+  'epub',
+]);
+const AUDIO_EXT = new Set([
+  'mp3', 'wav', 'flac', 'm4a', 'ogg', 'aac',
+  'opus', 'aiff', 'aif', 'wma', 'amr',
+]);
+const BROWSER_AUDIO_EXT = new Set(['mp3', 'wav', 'flac', 'm4a', 'ogg', 'aac', 'opus', 'aiff', 'aif']);
+const VIDEO_EXT = new Set([
+  'mp4', 'mov', 'webm', 'mkv', 'avi', 'm4v',
+  'wmv', 'flv', 'mpg', 'mpeg', '3gp', 'mts', 'm2ts', 'vob',
+]);
+// Containers a stock browser <video> element can usually play. Everything else
+// in VIDEO_EXT gets a poster frame plus a "reveal in Finder" note instead of a
+// Play button that would just fail.
+const BROWSER_VIDEO_EXT = new Set(['mp4', 'm4v', 'webm', 'mov']);
 const PDF_EXT = new Set(['pdf']);
 const ZIP_EXT = new Set(['zip']);
-const TEXT_EXT = new Set(['txt', 'md', 'json', 'csv', 'tsv', 'log', 'yaml', 'yml']);
+const TEXT_EXT = new Set([
+  'txt', 'md', 'json', 'csv', 'tsv', 'log', 'yaml', 'yml',
+  'eml', 'ics', 'vcf',
+  'html', 'htm', 'xml', 'ini', 'conf', 'toml', 'sh', 'py', 'js', 'ts', 'css', 'sql',
+]);
 const DEST_KEYS = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9'];
 
 function extOf(filePath) {
@@ -51,11 +75,15 @@ const MIME_OVERRIDES = {
   heif: 'image/heif',
   flac: 'audio/flac',
   dng: 'image/x-adobe-dng',
+  opus: 'audio/ogg',
+  aiff: 'audio/aiff',
+  aif: 'audio/aiff',
+  ico: 'image/x-icon',
 };
 
 function previewTypeFor(filePath) {
   const ext = extOf(filePath);
-  if (IMAGE_EXT.has(ext) || RAW_EXT.has(ext)) return 'image';
+  if (IMAGE_EXT.has(ext) || RAW_EXT.has(ext) || QL_PREVIEW_EXT.has(ext)) return 'image';
   if (AUDIO_EXT.has(ext)) return 'audio';
   if (VIDEO_EXT.has(ext)) return 'video';
   if (PDF_EXT.has(ext)) return 'pdf';
@@ -67,7 +95,7 @@ function previewTypeFor(filePath) {
 /** Exts whose original bytes don't render in most browsers — serve QL thumb as preview when possible. */
 function needsThumbnailPreview(filePath) {
   const ext = extOf(filePath);
-  return RAW_EXT.has(ext) || ext === 'heic' || ext === 'heif';
+  return RAW_EXT.has(ext) || QL_PREVIEW_EXT.has(ext) || ext === 'heic' || ext === 'heif';
 }
 
 function formatSize(bytes) {
@@ -243,6 +271,12 @@ class FolderAdapter extends Adapter {
         title: path.basename(rel),
         subtitle: dir === '.' ? undefined : dir,
         previewType: previewTypeFor(rel),
+        browserPlayable:
+          previewTypeFor(rel) === 'video'
+            ? BROWSER_VIDEO_EXT.has(extOf(rel))
+            : previewTypeFor(rel) === 'audio'
+              ? BROWSER_AUDIO_EXT.has(extOf(rel))
+              : true,
         meta: {
           size: formatSize(stat.size),
           modified: stat.mtime.toISOString().slice(0, 10),

@@ -37,6 +37,8 @@
   let detailsDismissed = false;
   let detailsForId = null;
   let detailsCache = null;
+  let prefetchTimer = null;
+  const prefetchedThumbs = new Set();
 
   const KEY_LABEL = {
     ArrowLeft: '←',
@@ -95,6 +97,8 @@
         const img = document.createElement('img');
         img.src = thumbSrc;
         img.alt = item.title;
+        img.loading = 'lazy';
+        img.decoding = 'async';
         img.draggable = false;
         img.addEventListener(
           'error',
@@ -120,6 +124,8 @@
         const img = document.createElement('img');
         img.src = thumbSrc;
         img.alt = item.title;
+        img.loading = 'lazy';
+        img.decoding = 'async';
         img.draggable = false;
         const badge = document.createElement('div');
         badge.className = 'preview-badge';
@@ -160,6 +166,21 @@
         break;
       }
       case 'audio': {
+        if (item.browserPlayable === false) {
+          const ext = (item.title.split('.').pop() || '').toUpperCase();
+          const badge = document.createElement('div');
+          badge.className = 'preview-badge';
+          badge.textContent = ext ? `AUDIO · ${ext}` : 'AUDIO';
+          wrap.appendChild(badge);
+
+          const note = document.createElement('div');
+          note.className = 'video-fallback';
+          note.textContent =
+            "This audio format can't play in the browser. Press i → Reveal in Finder to open it in a player.";
+          wrap.appendChild(note);
+          break;
+        }
+
         // Custom seek UI (native <audio controls> scrubber fights card swipe /
         // shadow-DOM hit targets and often jumps back to 0:00).
         const audio = document.createElement('audio');
@@ -296,15 +317,147 @@
         break;
       }
       case 'video': {
-        const video = document.createElement('video');
-        video.controls = true;
-        video.autoplay = true;
-        video.muted = true;
-        video.loop = true;
-        video.playsInline = true;
-        video.poster = thumbSrc;
-        video.src = src;
-        wrap.appendChild(video);
+        if (item.browserPlayable === false) {
+          // Container the browser can't decode (wmv, flv, mpg, ...). Show the
+          // ffmpeg poster frame and say where to open it, instead of a Play button.
+          const ext = (item.title.split('.').pop() || '').toUpperCase();
+          const unplayableBadge = document.createElement('div');
+          unplayableBadge.className = 'preview-badge';
+          unplayableBadge.textContent = ext ? `VIDEO · ${ext}` : 'VIDEO';
+          wrap.appendChild(unplayableBadge);
+
+          const poster = document.createElement('img');
+          poster.src = thumbSrc;
+          poster.alt = item.title;
+          poster.loading = 'lazy';
+          poster.decoding = 'async';
+          poster.draggable = false;
+          poster.addEventListener('error', () => poster.remove(), { once: true });
+          wrap.appendChild(poster);
+
+          const note = document.createElement('div');
+          note.className = 'video-unplayable';
+          note.textContent =
+            "This format can't play in the browser. Press i → Reveal in Finder to open it in a player.";
+          wrap.appendChild(note);
+          break;
+        }
+
+        // Lazy-load video: render lightweight poster + Play button first so
+        // swiping past large videos never stalls on full-file buffering.
+        wrap.classList.add('video-preview');
+
+        const badge = document.createElement('div');
+        badge.className = 'preview-badge';
+        badge.textContent = 'VIDEO';
+        wrap.appendChild(badge);
+
+        let posterLoaded = false;
+        let activated = false;
+
+        const posterImg = document.createElement('img');
+        posterImg.src = thumbSrc;
+        posterImg.alt = item.title;
+        posterImg.loading = 'lazy';
+        posterImg.decoding = 'async';
+        posterImg.draggable = false;
+        posterImg.addEventListener('load', () => {
+          posterLoaded = true;
+        });
+
+        const fallback = document.createElement('div');
+        fallback.className = 'video-fallback';
+        fallback.textContent = 'Video — click Play (or press p) to load';
+        fallback.hidden = true;
+
+        posterImg.addEventListener(
+          'error',
+          () => {
+            posterImg.remove();
+            if (!activated) fallback.hidden = false;
+          },
+          { once: true }
+        );
+
+        const playBtn = document.createElement('button');
+        playBtn.type = 'button';
+        playBtn.className = 'video-play-btn';
+        playBtn.title = 'Load and play video (p)';
+        playBtn.setAttribute('aria-label', `Play video ${item.title} (p)`);
+        playBtn.innerHTML =
+          '<svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path fill="currentColor" d="M8 5.14v13.72a1 1 0 0 0 1.53.85l11-6.86a1 1 0 0 0 0-1.7l-11-6.86A1 1 0 0 0 8 5.14Z"/></svg><span>Play</span>';
+
+        const statusBadge = document.createElement('div');
+        statusBadge.className = 'video-loading';
+        statusBadge.hidden = true;
+
+        function activateVideo() {
+          if (activated) return;
+          activated = true;
+          playBtn.remove();
+          fallback.remove();
+          posterImg.remove();
+          wrap.classList.add('video-active');
+
+          statusBadge.textContent = 'Loading video…';
+          statusBadge.hidden = false;
+
+          const video = document.createElement('video');
+          video.controls = true;
+          video.loop = true;
+          video.playsInline = true;
+          video.preload = 'auto';
+          if (posterLoaded) video.poster = thumbSrc;
+
+          const hideLoading = () => {
+            statusBadge.hidden = true;
+          };
+          video.addEventListener('canplay', hideLoading, { once: true });
+          video.addEventListener('playing', hideLoading);
+          video.addEventListener('waiting', () => {
+            if (!document.body.contains(video)) return;
+            statusBadge.textContent = 'Buffering…';
+            statusBadge.hidden = false;
+          });
+          video.addEventListener(
+            'error',
+            () => {
+              video.remove();
+              statusBadge.hidden = true;
+              const errEl = document.createElement('div');
+              errEl.className = 'video-error';
+              errEl.textContent = "Can't play this video in browser — press i to Reveal in Finder";
+              wrap.appendChild(errEl);
+            },
+            { once: true }
+          );
+
+          video.src = src;
+          wrap.appendChild(video);
+
+          const playPromise = video.play();
+          if (playPromise && typeof playPromise.catch === 'function') {
+            playPromise.catch(() => {
+              // Browser blocked unmuted play; retry muted so playback still starts.
+              if (!document.body.contains(video)) return;
+              video.muted = true;
+              video.play().catch(() => {});
+            });
+          }
+        }
+
+        playBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          activateVideo();
+        });
+        wrap.addEventListener('click', () => {
+          if (!activated) activateVideo();
+        });
+
+        wrap.appendChild(posterImg);
+        wrap.appendChild(fallback);
+        wrap.appendChild(playBtn);
+        wrap.appendChild(statusBadge);
         break;
       }
       case 'text': {
@@ -705,10 +858,50 @@
     }
   }
 
+  function cleanupDeckMedia() {
+    for (const media of deckEl.querySelectorAll('video, audio')) {
+      try {
+        media.pause();
+        media.removeAttribute('src');
+        media.load();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  function prefetchUpcomingThumbnails(upcoming) {
+    if (prefetchTimer) {
+      clearTimeout(prefetchTimer);
+      prefetchTimer = null;
+    }
+    const candidates = (upcoming || [])
+      .filter((item) => item && (item.previewType === 'image' || item.previewType === 'video' || item.previewType === 'pdf'))
+      .slice(0, 2);
+    if (!candidates.length) return;
+
+    prefetchTimer = setTimeout(() => {
+      prefetchTimer = null;
+      if (prefetchedThumbs.size > 500) prefetchedThumbs.clear();
+      for (const item of candidates) {
+        if (prefetchedThumbs.has(item.id)) continue;
+        prefetchedThumbs.add(item.id);
+        const img = new Image();
+        img.decoding = 'async';
+        img.src = `/api/thumbnail/${item.id}`;
+      }
+    }, 150);
+  }
+
   function renderDeck() {
+    cleanupDeckMedia();
     deckEl.innerHTML = '';
     if (!state) return;
     if (!state.current) {
+      if (prefetchTimer) {
+        clearTimeout(prefetchTimer);
+        prefetchTimer = null;
+      }
       const empty = document.createElement('div');
       empty.className = 'empty-state';
       empty.appendChild(document.createTextNode(`All done. ${state.total} item(s) reviewed.`));
@@ -734,6 +927,7 @@
     deckEl.appendChild(card);
     renderActionsRow(state.actions);
     announce(`Item ${position.index} of ${position.total}: ${state.current.title}`);
+    prefetchUpcomingThumbnails(state.upcoming);
 
     const wantDetails =
       detailsOpen || ((state.ui && state.ui.showDetailsByDefault) && !detailsDismissed);
@@ -753,6 +947,7 @@
   }
 
   function showError(message) {
+    cleanupDeckMedia();
     deckEl.textContent = '';
     const el = document.createElement('div');
     el.className = 'error-state';
@@ -965,6 +1160,22 @@
     if (action) {
       e.preventDefault();
       triggerAction(action.id);
+      return;
+    }
+
+    if ((e.key === 'p' || e.key === 'P') && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      const playBtn = deckEl.querySelector('.video-play-btn');
+      if (playBtn) {
+        e.preventDefault();
+        playBtn.click();
+        return;
+      }
+      const video = deckEl.querySelector('video');
+      if (video) {
+        e.preventDefault();
+        if (video.paused) video.play().catch(() => {});
+        else video.pause();
+      }
     }
   });
 

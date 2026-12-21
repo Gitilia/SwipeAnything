@@ -58,6 +58,8 @@ test('list() sets previewType for video, audio, csv, pdf, raw, and unknown binar
   fs.writeFileSync(path.join(dir, 'sheet.xlsx'), 'PK\x03\x04-not-really-xlsx');
   fs.writeFileSync(path.join(dir, 'photo.webp'), 'fake-webp');
   fs.writeFileSync(path.join(dir, 'blob.bin'), 'unknown-binary');
+  fs.writeFileSync(path.join(dir, 'old.WMV'), 'fake-wmv'); // no browser playback, still a video
+  fs.writeFileSync(path.join(dir, 'dvd.mpg'), 'fake-mpg');
 
   const adapter = new FolderAdapter({ folderPath: dir, extensions: '' });
   await adapter.init();
@@ -74,6 +76,72 @@ test('list() sets previewType for video, audio, csv, pdf, raw, and unknown binar
   assert.equal(byTitle['photo.webp'], 'image');
   assert.equal(byTitle['sheet.xlsx'], 'text');
   assert.equal(byTitle['blob.bin'], 'none');
+  assert.equal(byTitle['old.WMV'], 'video');
+  assert.equal(byTitle['dvd.mpg'], 'video');
+
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('list() marks non-browser video containers as not playable in the browser', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'swipeanything-video-'));
+  fs.writeFileSync(path.join(dir, 'clip.mp4'), 'fake-mp4-bytes');
+  fs.writeFileSync(path.join(dir, 'old.wmv'), 'fake-wmv-bytes');
+  fs.writeFileSync(path.join(dir, 'dvd.MPG'), 'fake-mpg-bytes');
+
+  const adapter = new FolderAdapter({ folderPath: dir, extensions: '' });
+  await adapter.init();
+  const byTitle = Object.fromEntries((await adapter.list()).map((i) => [i.title, i]));
+
+  assert.equal(byTitle['old.wmv'].previewType, 'video');
+  assert.equal(byTitle['old.wmv'].browserPlayable, false);
+  assert.equal(byTitle['dvd.MPG'].previewType, 'video');
+  assert.equal(byTitle['dvd.MPG'].browserPlayable, false);
+  assert.equal(byTitle['clip.mp4'].previewType, 'video');
+  assert.equal(byTitle['clip.mp4'].browserPlayable, true);
+
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('list() classifies iWork, ODF, design images, epub, email/markup text, and extra audio', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'swipeanything-more-types-'));
+  const fixtures = [
+    // Apple iWork + ODF -> Quick Look image preview
+    'doc.pages', 'budget.numbers', 'deck.key', 'calc.ods', 'slides.odp',
+    // Extra images & design files
+    'art.psd', 'logo.ai', 'vec.eps', 'fav.ico', 'pic.jp2', 'pic.jxl',
+    // Ebook -> Quick Look cover preview
+    'book.epub',
+    // Email / calendar / markup / config / scripts -> plain text preview
+    'msg.eml', 'invite.ics', 'contact.vcf',
+    'page.html', 'old.htm', 'cfg.xml', 'app.ini', 'nginx.conf', 'app.toml',
+    'run.sh', 'mod.py', 'app.js', 'index.ts', 'style.css', 'query.sql',
+    // Extra audio
+    'voice.opus', 'track.aiff', 'clip.aif', 'old.wma', 'memo.amr',
+  ];
+  for (const name of fixtures) {
+    fs.writeFileSync(path.join(dir, name), 'fixture-bytes');
+  }
+
+  const adapter = new FolderAdapter({ folderPath: dir, extensions: '' });
+  await adapter.init();
+  const byTitle = Object.fromEntries((await adapter.list()).map((i) => [i.title, i]));
+
+  for (const name of ['doc.pages', 'budget.numbers', 'deck.key', 'calc.ods', 'slides.odp',
+    'art.psd', 'logo.ai', 'vec.eps', 'fav.ico', 'pic.jp2', 'pic.jxl', 'book.epub']) {
+    assert.equal(byTitle[name].previewType, 'image', name);
+  }
+  for (const name of ['msg.eml', 'invite.ics', 'contact.vcf', 'page.html', 'old.htm', 'cfg.xml',
+    'app.ini', 'nginx.conf', 'app.toml', 'run.sh', 'mod.py', 'app.js', 'index.ts', 'style.css', 'query.sql']) {
+    assert.equal(byTitle[name].previewType, 'text', name);
+  }
+  for (const name of ['voice.opus', 'track.aiff', 'clip.aif']) {
+    assert.equal(byTitle[name].previewType, 'audio', name);
+    assert.equal(byTitle[name].browserPlayable, true, name);
+  }
+  for (const name of ['old.wma', 'memo.amr']) {
+    assert.equal(byTitle[name].previewType, 'audio', name);
+    assert.equal(byTitle[name].browserPlayable, false, name);
+  }
 
   fs.rmSync(dir, { recursive: true, force: true });
 });
@@ -146,6 +214,32 @@ test('streamPreview serves an existing file via res.sendFile', async () => {
   const handled = await adapter.streamPreview(target.id, fakeRes);
   assert.equal(handled, true);
   assert.equal(sentPath, path.join(dir, target.title));
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('streamPreview sets MIME overrides for opus, aiff, and ico', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'swipeanything-mime-'));
+  fs.writeFileSync(path.join(dir, 'voice.opus'), 'fake-opus');
+  fs.writeFileSync(path.join(dir, 'track.aiff'), 'fake-aiff');
+  fs.writeFileSync(path.join(dir, 'fav.ico'), 'fake-ico');
+
+  const adapter = new FolderAdapter({ folderPath: dir, extensions: '' });
+  await adapter.init();
+  const byTitle = Object.fromEntries((await adapter.list()).map((i) => [i.title, i]));
+
+  for (const [name, expectedType] of [
+    ['voice.opus', 'audio/ogg'],
+    ['track.aiff', 'audio/aiff'],
+    ['fav.ico', 'image/x-icon'],
+  ]) {
+    let gotType = null;
+    let sentPath = null;
+    const fakeRes = { type: (t) => (gotType = t), sendFile: (p) => (sentPath = p) };
+    const handled = await adapter.streamPreview(byTitle[name].id, fakeRes);
+    assert.equal(handled, true, name);
+    assert.equal(gotType, expectedType, name);
+    assert.equal(sentPath, path.join(dir, name), name);
+  }
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
