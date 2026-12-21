@@ -68,6 +68,49 @@ function extOf(filePath) {
   return path.extname(filePath).slice(1).toLowerCase();
 }
 
+/** Return dir with a single trailing path separator for prefix containment checks. */
+function withTrailingSep(dir) {
+  return dir.endsWith(path.sep) ? dir : dir + path.sep;
+}
+
+/** Validate and normalize a single-segment trash directory name. */
+function normalizeTrashDirName(raw) {
+  const trimmed = raw == null ? '' : String(raw).trim();
+  if (!trimmed) return '.swipeanything-trash';
+  if (
+    trimmed === '.' ||
+    trimmed === '..' ||
+    /[/\\\0]/.test(trimmed) ||
+    path.basename(trimmed) !== trimmed
+  ) {
+    throw new Error(`Invalid trash folder name: ${trimmed}`);
+  }
+  return trimmed;
+}
+
+function setHeaderSafe(res, name, value) {
+  if (typeof res.setHeader === 'function') res.setHeader(name, value);
+  else if (typeof res.set === 'function') res.set(name, value);
+}
+
+/** Move a file, falling back to atomic copy+rename+unlink across filesystems (EXDEV). */
+async function moveFile(from, to) {
+  try {
+    await fsp.rename(from, to);
+  } catch (err) {
+    if (!err || err.code !== 'EXDEV') throw err;
+    const tmp = `${to}.${process.pid}.${Date.now()}.tmp`;
+    try {
+      await fsp.copyFile(from, tmp);
+      await fsp.rename(tmp, to);
+      await fsp.unlink(from);
+    } catch (copyErr) {
+      await fsp.rm(tmp, { force: true }).catch(() => {});
+      throw copyErr;
+    }
+  }
+}
+
 // Express/`send`'s bundled mime database doesn't know some of these, and
 // browsers need the right Content-Type to render/play a streamed preview.
 const MIME_OVERRIDES = {
@@ -184,8 +227,9 @@ class FolderAdapter extends Adapter {
   constructor(settings) {
     super(settings);
     this.folderPath = path.resolve(settings.folderPath || '.');
-    this.trashDirName = settings.trashDirName || '.swipeanything-trash';
-    this.trashDir = path.join(this.folderPath, this.trashDirName);
+    this.trashDirName = normalizeTrashDirName(settings.trashDirName);
+    this.trashDir = path.resolve(this.folderPath, this.trashDirName);
+    this._realRoot = null;
     this.recursive = Boolean(settings.recursive);
     const extList = String(settings.extensions || '')
       .split(',')
@@ -212,10 +256,27 @@ class FolderAdapter extends Adapter {
     return actions;
   }
 
+  async _ensureRealRoot() {
+    if (!this._realRoot) {
+      this._realRoot = await fsp.realpath(this.folderPath);
+    }
+    return this._realRoot;
+  }
+
   async init() {
     const stat = await fsp.stat(this.folderPath).catch(() => null);
     if (!stat || !stat.isDirectory()) {
       throw new Error(`Folder not found: ${this.folderPath}`);
+    }
+    this._realRoot = await fsp.realpath(this.folderPath);
+
+    const rootPrefix = withTrailingSep(this.folderPath);
+    if (this.trashDir === this.folderPath || !this.trashDir.startsWith(rootPrefix)) {
+      throw new Error(`Refusing to use trash folder outside source folder: ${this.trashDirName}`);
+    }
+    const trashLstat = await fsp.lstat(this.trashDir).catch(() => null);
+    if (trashLstat && trashLstat.isSymbolicLink()) {
+      throw new Error(`Refusing to use symlinked trash folder: ${this.trashDirName}`);
     }
     await fsp.mkdir(this.trashDir, { recursive: true });
 
@@ -232,9 +293,15 @@ class FolderAdapter extends Adapter {
   }
 
   _isExcludedDir(absPath) {
-    if (absPath === this.trashDir || absPath.startsWith(this.trashDir + path.sep)) return true;
+    const trashPrefix = withTrailingSep(this.trashDir);
+    if (absPath === this.trashDir || absPath.startsWith(trashPrefix)) return true;
+    const rootPrefix = withTrailingSep(this.folderPath);
     for (const dest of Object.values(this.destinations)) {
-      if (absPath === dest.path || absPath.startsWith(dest.path + path.sep)) return true;
+      // Only exclude destinations that actually sit inside this.folderPath;
+      // an ancestor destination (e.g. sorting Photos/inbox into Photos) must
+      // not hide every subfolder of the inbox.
+      if (!dest.path.startsWith(rootPrefix)) continue;
+      if (absPath === dest.path || absPath.startsWith(withTrailingSep(dest.path))) return true;
     }
     return false;
   }
@@ -251,6 +318,13 @@ class FolderAdapter extends Adapter {
         if (this.recursive) files = files.concat(await this._walk(abs, rel));
         continue;
       }
+      if (entry.isSymbolicLink()) {
+        const realRoot = await this._ensureRealRoot();
+        const realTarget = await fsp.realpath(abs).catch(() => null);
+        if (!realTarget || !realTarget.startsWith(withTrailingSep(realRoot))) continue;
+        const targetStat = await fsp.stat(realTarget).catch(() => null);
+        if (!targetStat || !targetStat.isFile()) continue;
+      }
       const ext = extOf(entry.name);
       if (this.extensions && !this.extensions.has(ext)) continue;
       files.push(rel);
@@ -259,12 +333,17 @@ class FolderAdapter extends Adapter {
   }
 
   async list() {
+    const realRoot = await this._ensureRealRoot();
+    const realRootPrefix = withTrailingSep(realRoot);
     const relativePaths = await this._walk(this.folderPath);
     relativePaths.sort((a, b) => a.localeCompare(b));
     const items = [];
     for (const rel of relativePaths) {
       const abs = path.join(this.folderPath, rel);
-      const stat = await fsp.stat(abs);
+      const realAbs = await fsp.realpath(abs).catch(() => null);
+      if (!realAbs || !realAbs.startsWith(realRootPrefix)) continue;
+      const stat = await fsp.stat(realAbs).catch(() => null);
+      if (!stat || !stat.isFile()) continue;
       const dir = path.dirname(rel);
       items.push({
         id: idFor(rel),
@@ -289,17 +368,32 @@ class FolderAdapter extends Adapter {
   _absoluteFor(itemId) {
     const rel = pathForId(itemId);
     const abs = path.resolve(this.folderPath, rel);
-    if (abs !== this.folderPath && !abs.startsWith(this.folderPath + path.sep)) {
+    if (abs === this.folderPath || !abs.startsWith(withTrailingSep(this.folderPath))) {
+      throw new Error('Invalid item id');
+    }
+    return abs;
+  }
+
+  async _resolveInsideRoot(itemId) {
+    const abs = this._absoluteFor(itemId);
+    if (!fs.existsSync(abs)) return null;
+    const realRoot = await this._ensureRealRoot();
+    const realAbs = await fsp.realpath(abs).catch(() => null);
+    if (!realAbs || realAbs === realRoot || !realAbs.startsWith(withTrailingSep(realRoot))) {
       throw new Error('Invalid item id');
     }
     return abs;
   }
 
   async streamPreview(itemId, res) {
-    const abs = this._absoluteFor(itemId);
-    if (!fs.existsSync(abs)) return false;
+    const abs = await this._resolveInsideRoot(itemId);
+    if (!abs) return false;
 
-    if (ZIP_EXT.has(extOf(abs))) {
+    const ext = extOf(abs);
+    setHeaderSafe(res, 'X-Content-Type-Options', 'nosniff');
+
+    if (ZIP_EXT.has(ext)) {
+      setHeaderSafe(res, 'Content-Security-Policy', "default-src 'none'; sandbox");
       try {
         const listing = await listZipEntries(abs);
         res.type('text/plain; charset=utf-8');
@@ -312,47 +406,66 @@ class FolderAdapter extends Adapter {
       }
     }
 
-    if (OFFICE_EXT.has(extOf(abs))) {
+    if (OFFICE_EXT.has(ext)) {
+      setHeaderSafe(res, 'Content-Security-Policy', "default-src 'none'; sandbox");
       try {
         const text = await extractOfficePreview(abs);
         res.type('text/plain; charset=utf-8');
-        res.send(text || `(no readable text found in .${extOf(abs)} file)`);
+        res.send(text || `(no readable text found in .${ext} file)`);
         return true;
       } catch (err) {
         res.type('text/plain; charset=utf-8');
-        res.status(200).send(`(could not preview .${extOf(abs)}: ${err.message})`);
+        res.status(200).send(`(could not preview .${ext}: ${err.message})`);
         return true;
       }
     }
 
-    // RAW / HEIC: browsers usually can't decode the original — prefer a Quick Look PNG.
+    // Serve all text/markup/script files as plain text in a sandboxed CSP so
+    // .html/.xml/.js can never execute active scripts on the app's origin.
+    if (TEXT_EXT.has(ext)) {
+      setHeaderSafe(res, 'Content-Security-Policy', "default-src 'none'; sandbox");
+      res.type('text/plain; charset=utf-8');
+      res.sendFile(abs);
+      return true;
+    }
+
+    // RAW / HEIC / Quick Look docs: browsers usually can't decode the original.
     if (needsThumbnailPreview(abs)) {
       const thumbPath = await getThumbnail(abs);
       if (thumbPath) {
+        setHeaderSafe(res, 'Content-Security-Policy', "default-src 'none'; sandbox");
         res.type('image/png');
         res.sendFile(thumbPath);
         return true;
       }
     }
 
-    const override = MIME_OVERRIDES[extOf(abs)];
+    if (PDF_EXT.has(ext)) {
+      setHeaderSafe(res, 'Content-Security-Policy', "default-src 'none'; object-src 'self'; frame-ancestors 'self'");
+    } else {
+      setHeaderSafe(res, 'Content-Security-Policy', "default-src 'none'; sandbox");
+    }
+
+    const override = MIME_OVERRIDES[ext];
     if (override) res.type(override);
     res.sendFile(abs);
     return true;
   }
 
   async streamThumbnail(itemId, res) {
-    const abs = this._absoluteFor(itemId);
-    if (!fs.existsSync(abs)) return false;
+    const abs = await this._resolveInsideRoot(itemId);
+    if (!abs) return false;
     const thumbPath = await getThumbnail(abs);
     if (!thumbPath) return false;
+    setHeaderSafe(res, 'X-Content-Type-Options', 'nosniff');
+    setHeaderSafe(res, 'Content-Security-Policy', "default-src 'none'; sandbox");
     res.sendFile(thumbPath);
     return true;
   }
 
   async getDetails(itemId) {
-    const abs = this._absoluteFor(itemId);
-    if (!fs.existsSync(abs)) throw new Error('File not found');
+    const abs = await this._resolveInsideRoot(itemId);
+    if (!abs) throw new Error('File not found');
     const details = await collectFileDetails(abs);
     if (ZIP_EXT.has(extOf(abs))) {
       try {
@@ -377,8 +490,8 @@ class FolderAdapter extends Adapter {
 
   async reveal(itemId) {
     if (process.platform !== 'darwin') return false;
-    const abs = this._absoluteFor(itemId);
-    if (!fs.existsSync(abs)) throw new Error('File not found');
+    const abs = await this._resolveInsideRoot(itemId);
+    if (!abs) throw new Error('File not found');
     await execFileAsync('open', ['-R', abs], { timeout: 5000 });
     return true;
   }
@@ -402,9 +515,10 @@ class FolderAdapter extends Adapter {
 
   async applyAction(item, actionId) {
     if (actionId === 'reject') {
-      const from = this._absoluteFor(item.id);
+      const from = await this._resolveInsideRoot(item.id);
+      if (!from) throw new Error('File not found');
       const to = path.join(this.trashDir, `${Date.now()}__${path.basename(from)}`);
-      await fsp.rename(from, to);
+      await moveFile(from, to);
       return { type: 'move', from, to };
     }
 
@@ -412,10 +526,11 @@ class FolderAdapter extends Adapter {
     if (moveMatch) {
       const dest = this.destinations[moveMatch[1]];
       if (!dest) throw new Error(`No destination configured for key ${moveMatch[1]}`);
-      const from = this._absoluteFor(item.id);
+      const from = await this._resolveInsideRoot(item.id);
+      if (!from) throw new Error('File not found');
       await fsp.mkdir(dest.path, { recursive: true });
       const to = await this._uniqueTarget(dest.path, path.basename(from));
-      await fsp.rename(from, to);
+      await moveFile(from, to);
       return { type: 'move', from, to, destKey: dest.key, destLabel: dest.label };
     }
 
@@ -426,7 +541,7 @@ class FolderAdapter extends Adapter {
   async undo(record) {
     if (record && record.type === 'move') {
       await fsp.mkdir(path.dirname(record.from), { recursive: true });
-      await fsp.rename(record.to, record.from);
+      await moveFile(record.to, record.from);
     }
   }
 
@@ -437,11 +552,25 @@ class FolderAdapter extends Adapter {
   }
 
   async emptyTrash() {
-    const entries = await fsp.readdir(this.trashDir).catch(() => []);
+    const trashResolved = path.resolve(this.folderPath, this.trashDirName);
+    if (trashResolved === this.folderPath || !trashResolved.startsWith(withTrailingSep(this.folderPath))) {
+      throw new Error('Refusing to empty trash outside source folder');
+    }
+    const trashLstat = await fsp.lstat(trashResolved).catch(() => null);
+    if (!trashLstat) return;
+    if (trashLstat.isSymbolicLink() || !trashLstat.isDirectory()) {
+      throw new Error('Refusing to empty non-directory or symlinked trash folder');
+    }
+    const realRoot = await this._ensureRealRoot();
+    const realTrash = await fsp.realpath(trashResolved);
+    if (realTrash === realRoot || !realTrash.startsWith(withTrailingSep(realRoot))) {
+      throw new Error('Refusing to empty trash resolving outside source folder');
+    }
+    const entries = await fsp.readdir(trashResolved).catch(() => []);
     await Promise.all(
       entries
         .filter((name) => !name.startsWith('.'))
-        .map((name) => fsp.rm(path.join(this.trashDir, name), { recursive: true, force: true }))
+        .map((name) => fsp.rm(path.join(trashResolved, name), { recursive: true, force: true }))
     );
   }
 

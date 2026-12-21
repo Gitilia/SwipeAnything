@@ -343,3 +343,87 @@ test('uiHints() reflects showDetailsByDefault', async () => {
   assert.deepEqual(adapter.uiHints(), { showDetailsByDefault: true, supportsDetails: true });
   fs.rmSync(dir, { recursive: true, force: true });
 });
+
+test('constructor rejects unsafe trashDirName values (., .., slashes)', () => {
+  const dir = makeFixture();
+  for (const bad of ['.', '..', '../escape', 'a/b', 'a\\b']) {
+    assert.throws(() => new FolderAdapter({ folderPath: dir, trashDirName: bad }), /Invalid trash folder name/);
+  }
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('list() skips broken symlinks, directory symlinks, and escaping symlinks; streamPreview blocks symlink escape', async () => {
+  const dir = makeFixture();
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'swipeanything-outside-'));
+  const secretFile = path.join(outside, 'secret.txt');
+  fs.writeFileSync(secretFile, 'top-secret');
+  const outsideDir = path.join(outside, 'subdir');
+  fs.mkdirSync(outsideDir);
+
+  fs.symlinkSync(secretFile, path.join(dir, 'escape.txt'));
+  fs.symlinkSync(path.join(dir, 'does-not-exist.txt'), path.join(dir, 'broken.txt'));
+  fs.symlinkSync(outsideDir, path.join(dir, 'dirlink'));
+
+  try {
+    const adapter = new FolderAdapter({ folderPath: dir, extensions: '' });
+    await adapter.init();
+    const titles = (await adapter.list()).map((i) => i.title).sort();
+    assert.deepEqual(titles, ['keep-me.txt', 'reject-me.txt']);
+
+    const escapeId = Buffer.from('escape.txt').toString('base64url');
+    const fakeRes = { sendFile: () => assert.fail('must not serve escaping symlink'), type: () => {} };
+    await assert.rejects(() => adapter.streamPreview(escapeId, fakeRes), /Invalid item id/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(outside, { recursive: true, force: true });
+  }
+});
+
+test('list() does not hide subfolders when an organize destination is an ancestor of folderPath', async () => {
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), 'swipeanything-ancestor-'));
+  const inbox = path.join(parent, 'inbox');
+  const nested = path.join(inbox, 'nested');
+  fs.mkdirSync(nested, { recursive: true });
+  fs.writeFileSync(path.join(inbox, 'top.txt'), 'top');
+  fs.writeFileSync(path.join(nested, 'deep.txt'), 'deep');
+
+  try {
+    const adapter = new FolderAdapter({
+      folderPath: inbox,
+      extensions: '',
+      recursive: true,
+      destinations: { 1: { path: parent, label: 'Parent' } },
+    });
+    await adapter.init();
+    const titles = (await adapter.list()).map((i) => i.title).sort();
+    assert.deepEqual(titles, ['deep.txt', 'top.txt']);
+  } finally {
+    fs.rmSync(parent, { recursive: true, force: true });
+  }
+});
+
+test('streamPreview forces text/plain + sandbox CSP + nosniff for .html files', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'swipeanything-xss-'));
+  fs.writeFileSync(path.join(dir, 'poc.html'), '<script>alert(1)</script>');
+  try {
+    const adapter = new FolderAdapter({ folderPath: dir, extensions: '' });
+    await adapter.init();
+    const [item] = await adapter.list();
+    const headers = {};
+    let contentType = null;
+    let sentPath = null;
+    const fakeRes = {
+      setHeader: (k, v) => (headers[k.toLowerCase()] = v),
+      type: (t) => (contentType = t),
+      sendFile: (p) => (sentPath = p),
+    };
+    const handled = await adapter.streamPreview(item.id, fakeRes);
+    assert.equal(handled, true);
+    assert.equal(contentType, 'text/plain; charset=utf-8');
+    assert.equal(headers['x-content-type-options'], 'nosniff');
+    assert.match(headers['content-security-policy'], /sandbox/);
+    assert.equal(sentPath, path.join(dir, 'poc.html'));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

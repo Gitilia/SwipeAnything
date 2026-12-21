@@ -89,3 +89,26 @@ test('listZipEntries reads names and sizes without extracting', async () => {
   assert.match(text, /data\/rows\.csv/);
   fs.rmSync(dir, { recursive: true, force: true });
 });
+
+test('listZipEntries rejects crafted EOCD with huge or out-of-bounds cenSize', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'swipeanything-zip-bad-'));
+  try {
+    const huge = path.join(dir, 'huge.zip');
+    const eocd = Buffer.alloc(22);
+    eocd.writeUInt32LE(0x06054b50, 0);
+    eocd.writeUInt32LE(0x7fffffff, 12); // cenSize > MAX_CEN_SIZE
+    eocd.writeUInt32LE(0, 16);
+    fs.writeFileSync(huge, eocd);
+    await assert.rejects(() => listZipEntries(huge), /size limit/i);
+
+    const oob = path.join(dir, 'oob.zip');
+    const eocd2 = Buffer.alloc(22);
+    eocd2.writeUInt32LE(0x06054b50, 0);
+    eocd2.writeUInt32LE(1024, 12); // > file size
+    eocd2.writeUInt32LE(0, 16);
+    fs.writeFileSync(oob, eocd2);
+    await assert.rejects(() => listZipEntries(oob), /bounds/i);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

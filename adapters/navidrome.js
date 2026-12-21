@@ -422,8 +422,11 @@ class NavidromeAdapter extends Adapter {
     // 200 full body or 206 partial (needed so <audio> can scrub)
     if (!(upstream.status === 200 || upstream.status === 206) || !upstream.body) return false;
     res.status(upstream.status);
-    const type = upstream.headers.get('content-type') || 'audio/mpeg';
-    res.set('Content-Type', type);
+    const rawType = String(upstream.headers.get('content-type') || '').toLowerCase();
+    const mime = rawType.split(';')[0].trim();
+    res.set('Content-Type', mime.startsWith('audio/') ? rawType : 'application/octet-stream');
+    res.set('X-Content-Type-Options', 'nosniff');
+    res.set('Content-Security-Policy', "default-src 'none'; sandbox");
     res.set('Accept-Ranges', upstream.headers.get('accept-ranges') || 'bytes');
     res.set('Cache-Control', 'no-store');
     const len = upstream.headers.get('content-length');
@@ -573,12 +576,8 @@ class NavidromeAdapter extends Adapter {
 
   async describeTrash() {
     if (!this.musicRoot) {
-      const rejected = await this._rejectedIds();
-      return {
-        label: REJECT_PLAYLIST,
-        count: rejected.size,
-        hint: 'Reject adds songs to a Navidrome playlist (no files deleted). Clear the playlist in Navidrome to restore.',
-      };
+      // In playlist-only mode there are no local quarantined files to empty.
+      return null;
     }
     const trashRoot = path.join(this.musicRoot, this.trashDirName);
     let count = 0;

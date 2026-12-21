@@ -449,3 +449,12 @@ test('_api retries 401 once and then surfaces error instead of looping', async (
     }
   );
 });
+
+test('describeTrash() returns null when musicRoot is unset (playlist-only mode)', async () => {
+  const adapter = new NavidromeAdapter({
+    serverUrl: 'https://navi.example.com',
+    username: 'u',
+    password: 'p',
+  });
+  assert.equal(await adapter.describeTrash(), null);
+});

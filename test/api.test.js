@@ -188,3 +188,136 @@ test('POST /api/filter narrows a json-queue session and persists the filter', as
   const cleared = await api('/api/filter', { method: 'POST', body: JSON.stringify({ filter: '' }) });
   assert.equal(cleared.body.total, 2);
 });
+
+test('server binds to 127.0.0.1 by default and blocks CSRF / non-loopback Host headers', async () => {
+  assert.equal(server.address().address, '127.0.0.1');
+
+  // Bodyless POST without JSON Content-Type or X-Requested-With is rejected
+  const rawCsrf = await fetch(`${base}/api/empty-trash`, { method: 'POST' });
+  assert.equal(rawCsrf.status, 403);
+
+  // Cross-site Sec-Fetch-Site header is rejected
+  const crossSite = await fetch(`${base}/api/empty-trash`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'Sec-Fetch-Site': 'cross-site' },
+  });
+  assert.equal(crossSite.status, 403);
+
+  // Cross-origin Origin header is rejected
+  const crossOrigin = await fetch(`${base}/api/empty-trash`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: 'https://evil.example' },
+  });
+  assert.equal(crossOrigin.status, 403);
+});
+
+test('preview rejects dotfiles outside active queue, empty-trash prunes undo, concurrent actions serialize, and restored files reappear on rescan', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'swipeanything-api-sec-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'one.txt'), '1');
+    fs.writeFileSync(path.join(dir, 'two.txt'), '2');
+    fs.writeFileSync(path.join(dir, '.env'), 'SECRET=nope');
+
+    const cfg = await api('/api/config', {
+      method: 'POST',
+      body: JSON.stringify({ adapter: 'folder', settings: { folderPath: dir, extensions: '' } }),
+    });
+    assert.equal(cfg.status, 200);
+
+    // .env dotfile is not in the queue -> 404
+    const envId = Buffer.from('.env').toString('base64url');
+    const envRes = await fetch(`${base}/api/preview/${envId}`);
+    assert.equal(envRes.status, 404);
+
+    // Overlapping POST /api/action calls for the same itemId: one succeeds, one 409s, two.txt is NOT skipped
+    const q = await api('/api/queue');
+    const firstId = q.body.current.id;
+    const [r1, r2] = await Promise.all([
+      api('/api/action', { method: 'POST', body: JSON.stringify({ itemId: firstId, actionId: 'keep' }) }),
+      api('/api/action', { method: 'POST', body: JSON.stringify({ itemId: firstId, actionId: 'keep' }) }),
+    ]);
+    const statuses = [r1.status, r2.status].sort();
+    assert.deepEqual(statuses, [200, 409]);
+    const afterRace = await api('/api/queue');
+    assert.equal(afterRace.body.current.title, 'two.txt');
+
+    // Reject two.txt, empty trash -> undo must not deadlock on deleted two.txt
+    const rej = await api('/api/action', {
+      method: 'POST',
+      body: JSON.stringify({ itemId: afterRace.body.current.id, actionId: 'reject' }),
+    });
+    assert.equal(rej.status, 200);
+    const emptied = await api('/api/empty-trash', { method: 'POST' });
+    assert.equal(emptied.status, 200);
+    // Undoing now pops one.txt's keep instead of throwing ENOENT on two.txt
+    const undone = await api('/api/undo', { method: 'POST' });
+    assert.equal(undone.status, 200);
+    assert.equal(undone.body.current.title, 'one.txt');
+
+    // Re-keep one.txt, drop a brand-new two.txt, rescan -> new two.txt must appear (not skipped!)
+    await api('/api/action', { method: 'POST', body: JSON.stringify({ itemId: undone.body.current.id, actionId: 'keep' }) });
+    fs.writeFileSync(path.join(dir, 'two.txt'), 'brand new 2');
+    const rescanned = await api('/api/rescan', { method: 'POST' });
+    assert.equal(rescanned.status, 200);
+    assert.equal(rescanned.body.current.title, 'two.txt');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('GET /api/config redacts password fields, preserves secrets on save, and writes 0600 files without secrets in session', async () => {
+  const originalFetch = global.fetch;
+  global.fetch = async (url, opts) => {
+    if (!String(url).startsWith('https://immich.example.com')) {
+      return originalFetch(url, opts);
+    }
+    if (String(url).endsWith('/users/me')) {
+      return { ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => ({ id: 'me' }) };
+    }
+    if (String(url).endsWith('/search/metadata')) {
+      return { ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => ({ assets: { items: [] } }) };
+    }
+    return { ok: false, status: 404, statusText: 'Not Found', text: async () => '' };
+  };
+  try {
+    const save = await api('/api/config', {
+      method: 'POST',
+      body: JSON.stringify({
+        adapter: 'immich',
+        settings: { serverUrl: 'https://immich.example.com', apiKey: 'super-secret-api-key-999', mode: 'chronological', take: 10 },
+      }),
+    });
+    assert.equal(save.status, 200);
+
+    // GET /api/config must not expose the plaintext secret
+    const got = await api('/api/config');
+    assert.equal(got.status, 200);
+    assert.equal(got.body.config.settings.apiKey, '');
+    assert.deepEqual(got.body.redactedSecrets, ['apiKey']);
+
+    // Session file must not contain plaintext secret
+    const sessionRaw = fs.readFileSync(process.env.SWIPEANYTHING_SESSION_PATH, 'utf8');
+    assert.ok(!sessionRaw.includes('super-secret-api-key-999'), 'plaintext secret leaked to session file');
+
+    // Config and session files have 0600 permissions on POSIX
+    if (process.platform !== 'win32') {
+      assert.equal(fs.statSync(process.env.SWIPEANYTHING_CONFIG_PATH).mode & 0o777, 0o600);
+      assert.equal(fs.statSync(process.env.SWIPEANYTHING_SESSION_PATH).mode & 0o777, 0o600);
+    }
+
+    // Saving updated non-secret setting with blank apiKey preserves the stored secret
+    const update = await api('/api/config', {
+      method: 'POST',
+      body: JSON.stringify({
+        adapter: 'immich',
+        settings: { serverUrl: 'https://immich.example.com', apiKey: '', mode: 'chronological', take: 25 },
+      }),
+    });
+    assert.equal(update.status, 200);
+    const savedOnDisk = JSON.parse(fs.readFileSync(process.env.SWIPEANYTHING_CONFIG_PATH, 'utf8'));
+    assert.equal(savedOnDisk.settings.apiKey, 'super-secret-api-key-999');
+    assert.equal(savedOnDisk.settings.take, 25);
+  } finally {
+    global.fetch = originalFetch;
+  }
+});

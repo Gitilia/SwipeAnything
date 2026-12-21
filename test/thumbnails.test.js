@@ -91,3 +91,31 @@ test(
     }
   }
 );
+
+test('getThumbnail waits for in-flight generator instead of returning a half-written cache file', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'swipeanything-thumb-race-'));
+  const cacheDir = path.join(dir, 'cache');
+  const filePath = path.join(dir, 'clip.mp4');
+  fs.writeFileSync(filePath, 'fake-video');
+
+  let finished = false;
+  const generator = async (_absPath, _size, cachedPath) => {
+    // Simulate a slow write that creates cachedPath early with 0 bytes
+    fs.writeFileSync(cachedPath, '');
+    await new Promise((r) => setTimeout(r, 40));
+    fs.writeFileSync(cachedPath, 'complete-png');
+    finished = true;
+    return cachedPath;
+  };
+
+  try {
+    const first = getThumbnail(filePath, { cacheDir, generator });
+    await new Promise((r) => setTimeout(r, 10));
+    const second = await getThumbnail(filePath, { cacheDir, generator });
+    assert.equal(finished, true, 'second caller must wait for in-flight generator');
+    assert.equal(fs.readFileSync(second, 'utf8'), 'complete-png');
+    await first;
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

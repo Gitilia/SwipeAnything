@@ -106,9 +106,9 @@ test('filter: words, key:value on meta, and -exclude', async () => {
     actions: [],
     filters: [{ label: 'Tier 1', query: 'tier:1' }],
     items: [
-      { id: 'a', title: '2024-01-02 · Amazon cereal', meta: { tier: 1, now: 'Other' }, text: 'groceries' },
-      { id: 'b', title: '2025-03-04 · Lysolic', meta: { tier: 2, now: 'Levkin' } },
-      { id: 'c', title: '2024-05-06 · Coffee', meta: { tier: 3, now: 'Ilia-Expenses' } },
+      { id: 'a', title: '2024-01-02 · ExampleStore cereal', meta: { tier: 1, now: 'Other', Category: 'Pantry' }, text: 'groceries' },
+      { id: 'b', title: '2025-03-04 · CleanCo', meta: { tier: 2, now: 'AcmeCo', Category: 'Office' } },
+      { id: 'c', title: '2024-05-06 · Coffee', meta: { tier: 3, now: 'General-Expenses' } },
     ],
   };
   const { dir, file } = makeQueue(doc);
@@ -118,10 +118,11 @@ test('filter: words, key:value on meta, and -exclude', async () => {
     return (await adapter.list()).map((i) => i.id);
   };
   assert.deepEqual(await run('tier:1'), ['a']);
-  assert.deepEqual(await run('now:levkin'), ['b']);
+  assert.deepEqual(await run('now:acmeco'), ['b']);
+  assert.deepEqual(await run('category:office'), ['b']);
   assert.deepEqual(await run('2024'), ['a', 'c']);
-  assert.deepEqual(await run('2024 -amazon'), ['c']);
-  assert.deepEqual(await run('title:lysolic'), ['b']);
+  assert.deepEqual(await run('2024 -examplestore'), ['c']);
+  assert.deepEqual(await run('title:cleanco'), ['b']);
   assert.deepEqual(await run(''), ['a', 'b', 'c']);
   const adapter = new JsonQueueAdapter({ queueFile: file, filter: 'tier:1' });
   await adapter.init();

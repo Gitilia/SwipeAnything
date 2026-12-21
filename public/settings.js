@@ -9,11 +9,17 @@
   let selectedAdapterId = null;
   let currentSettings = {};
   let savedConfig = null;
+  let redactedSecrets = new Set();
 
   async function api(path, options) {
+    const headers = {
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'SwipeAnything',
+      ...((options && options.headers) || {}),
+    };
     const res = await fetch(path, {
-      headers: { 'Content-Type': 'application/json' },
       ...options,
+      headers,
     });
     const body = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(body.error || `Request failed: ${res.status}`);
@@ -147,11 +153,17 @@
 
     wrap.className = 'form-field';
     const inputType = field.type === 'password' ? 'password' : field.type === 'number' ? 'number' : 'text';
+    const hasSavedSecret =
+      field.type === 'password' &&
+      savedConfig &&
+      savedConfig.adapter === selectedAdapterId &&
+      redactedSecrets.has(field.key);
+    const placeholder = hasSavedSecret ? 'Saved — leave blank to keep' : field.placeholder || '';
     wrap.innerHTML = `
       <label for="field_${field.key}">${field.label}${field.required ? ' *' : ''}</label>
       <input type="${inputType}" id="field_${field.key}" autocomplete="${field.type === 'password' ? 'off' : 'on'}"
         value="${value !== undefined ? escapeAttr(value) : ''}"
-        placeholder="${field.placeholder || ''}">
+        placeholder="${escapeAttr(placeholder)}">
     `;
     return wrap;
   }
@@ -225,6 +237,7 @@
     const [adapterList, configResp] = await Promise.all([api('/api/adapters'), api('/api/config')]);
     adapters = adapterList;
     savedConfig = configResp.config || null;
+    redactedSecrets = new Set(configResp.redactedSecrets || []);
     if (savedConfig) {
       selectedAdapterId = savedConfig.adapter;
       currentSettings = settingsFor(selectedAdapterId);
