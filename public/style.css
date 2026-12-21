@@ -247,6 +247,82 @@ h1 {
   background: #0a0a0b;
 }
 
+.card .preview.video-preview {
+  cursor: pointer;
+}
+
+.card .preview.video-preview.video-active {
+  cursor: default;
+}
+
+.card .preview .video-play-btn {
+  position: absolute;
+  inset: 0;
+  margin: auto;
+  width: fit-content;
+  height: 44px;
+  padding: 0 18px 0 14px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--accent) 55%, var(--border));
+  background: rgba(10, 10, 11, 0.82);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+  backdrop-filter: blur(6px);
+  transition: border-color var(--ease), background var(--ease), transform var(--ease);
+  z-index: 2;
+}
+
+.card .preview .video-play-btn:hover {
+  border-color: var(--accent);
+  background: rgba(18, 24, 32, 0.92);
+  transform: scale(1.03);
+}
+
+.card .preview .video-loading {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 3;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--accent);
+  background: rgba(10, 10, 11, 0.82);
+  border: 1px solid color-mix(in srgb, var(--accent) 40%, var(--border));
+  border-radius: 6px;
+  padding: 3px 8px;
+  pointer-events: none;
+}
+
+.card .preview .video-fallback,
+.card .preview .video-error {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--sub);
+  padding: 64px 20px 24px;
+  text-align: center;
+  line-height: 1.4;
+}
+
+.card .preview .video-error {
+  color: var(--reject);
+  padding: 28px 20px;
+}
+
+.card .preview .video-unplayable {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--sub);
+  padding: 10px 14px 14px;
+  text-align: center;
+  line-height: 1.4;
+}
+
 .card .preview iframe.pdf-frame {
   width: 100%;
   min-height: 200px;
@@ -685,7 +761,8 @@ h1 {
     animation: none;
   }
 
-  .action-btn:hover:not(:disabled) {
+  .action-btn:hover:not(:disabled),
+  .card .preview .video-play-btn:hover {
     transform: none;
   }
 
@@ -694,6 +771,7 @@ h1 {
   button.icon-link,
   .organize-btn,
   .action-btn,
+  .card .preview .video-play-btn,
   .adapter-card,
   .primary-btn,
   .secondary-btn {
