@@ -180,6 +180,22 @@
     saveBtn.className = 'primary-btn';
     saveBtn.textContent = 'Save & start swiping';
     formEl.appendChild(saveBtn);
+
+    // Clear the "Saved — leave blank to keep" hint if the user edits serverUrl
+    // or username, matching server-side endpoint-identity validation.
+    if (savedConfig && savedConfig.adapter === selectedAdapterId && redactedSecrets.size > 0) {
+      const clearSavedSecretHints = () => {
+        for (const field of adapter.configSchema) {
+          if (field.type !== 'password') continue;
+          const input = document.getElementById(`field_${field.key}`);
+          if (input) input.placeholder = field.placeholder || '';
+        }
+      };
+      for (const idKey of ['serverUrl', 'username']) {
+        const el = document.getElementById(`field_${idKey}`);
+        if (el) el.addEventListener('input', clearSavedSecretHints, { once: true });
+      }
+    }
   }
 
   function settingsFor(adapterId) {

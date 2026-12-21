@@ -68,8 +68,9 @@ app.use('/api', (req, res, next) => {
     }
   }
   const ct = String(req.headers['content-type'] || '').toLowerCase();
+  const mime = ct.split(';')[0].trim();
   const xrw = String(req.headers['x-requested-with'] || '');
-  if (!ct.includes('application/json') && xrw !== 'SwipeAnything') {
+  if (mime !== 'application/json' && xrw !== 'SwipeAnything') {
     return res.status(403).json({ error: 'Missing required CSRF header (Content-Type: application/json or X-Requested-With)' });
   }
   next();
@@ -122,12 +123,36 @@ function redactConfigForClient(config) {
   return { config: { adapter: config.adapter, settings }, redactedSecrets };
 }
 
+function normalizeEndpointIdentity(rawUrl) {
+  if (!rawUrl) return '';
+  try {
+    const u = new URL(String(rawUrl).trim());
+    const pathname = u.pathname.replace(/\/+$/, '');
+    return `${u.origin.toLowerCase()}${pathname}`;
+  } catch {
+    return null;
+  }
+}
+
 function mergePreservedSecrets(incoming, existing) {
   if (!existing || existing.adapter !== incoming.adapter) return incoming;
   const secretKeys = secretKeysForAdapter(incoming.adapter);
   if (!secretKeys.size) return incoming;
   const merged = { ...(incoming.settings || {}) };
   const prevSettings = existing.settings || {};
+
+  // Only preserve stored credentials when the connection identity (endpoint
+  // origin + normalized path, and username when used) is unchanged, preventing
+  // redacted secrets from being redirected to a different host or scheme.
+  if (prevSettings.serverUrl) {
+    const prevId = normalizeEndpointIdentity(prevSettings.serverUrl);
+    const nextId = normalizeEndpointIdentity(merged.serverUrl);
+    if (!prevId || !nextId || prevId !== nextId) return incoming;
+  }
+  if (prevSettings.username !== undefined && merged.username !== prevSettings.username) {
+    return incoming;
+  }
+
   for (const key of secretKeys) {
     if ((merged[key] === undefined || merged[key] === '') && prevSettings[key]) {
       merged[key] = prevSettings[key];
@@ -270,7 +295,13 @@ async function startSession(config) {
   if (saved) {
     const savedDecisions = collectSavedDecisions(saved);
     const currentIds = queue.map((i) => i.id);
-    if (arraysEqual(saved.itemIds, currentIds)) {
+    const hasRelocatedReturn =
+      config.adapter === 'folder' &&
+      currentIds.some((id) => {
+        const d = savedDecisions[id];
+        return typeof d === 'string' && (d === 'reject' || d.startsWith('move-'));
+      });
+    if (arraysEqual(saved.itemIds, currentIds) && !hasRelocatedReturn) {
       session.index = Math.min(Math.max(0, Number(saved.index) || 0), queue.length);
       session.history = Array.isArray(saved.history) ? saved.history : [];
       session.decisions = savedDecisions;
@@ -306,11 +337,16 @@ async function startSession(config) {
   return session;
 }
 
-async function ensureSession() {
+async function ensureSessionUnlocked() {
   if (session) return session;
   const config = loadConfig();
   if (!config) return null;
   return startSession(config);
+}
+
+async function ensureSession() {
+  if (session) return session;
+  return withSessionLock(ensureSessionUnlocked);
 }
 
 async function queuePayload(s) {
@@ -394,7 +430,6 @@ app.post('/api/rescan', (req, res) =>
   withSessionLock(async () => {
     const config = loadConfig();
     if (!config) return res.status(409).json({ error: 'Not configured yet' });
-    session = null;
     try {
       const s = await startSession(config);
       res.json(await queuePayload(s));
@@ -410,13 +445,11 @@ app.post('/api/filter', (req, res) =>
     const config = loadConfig();
     if (!config) return res.status(409).json({ error: 'Not configured yet' });
     const next = { ...config, settings: { ...(config.settings || {}), filter: String((req.body || {}).filter || '') } };
-    session = null;
     try {
       const s = await startSession(next);
       saveConfig(next);
       res.json(await queuePayload(s));
     } catch (err) {
-      session = null;
       res.status(400).json({ error: err.message });
     }
   })
@@ -481,7 +514,7 @@ app.post('/api/reveal/:itemId', async (req, res) => {
 
 app.post('/api/action', (req, res) =>
   withSessionLock(async () => {
-    const s = await ensureSession().catch(() => null);
+    const s = await ensureSessionUnlocked().catch(() => null);
     if (!s) return res.status(409).json({ error: 'Not configured yet' });
     const { itemId, actionId } = req.body || {};
     const item = s.queue[s.index];
@@ -510,7 +543,7 @@ app.post('/api/action', (req, res) =>
 
 app.post('/api/undo', (req, res) =>
   withSessionLock(async () => {
-    const s = await ensureSession().catch(() => null);
+    const s = await ensureSessionUnlocked().catch(() => null);
     if (!s) return res.status(409).json({ error: 'Not configured yet' });
     const entry = s.history.pop();
     if (!entry) return res.status(409).json({ error: 'Nothing to undo' });
@@ -535,16 +568,31 @@ app.post('/api/undo', (req, res) =>
 
 app.post('/api/empty-trash', (req, res) =>
   withSessionLock(async () => {
-    const s = await ensureSession().catch(() => null);
+    const s = await ensureSessionUnlocked().catch(() => null);
     if (!s) return res.status(409).json({ error: 'Not configured yet' });
     try {
       await s.adapter.emptyTrash();
     } catch (err) {
       return res.status(400).json({ error: err.message });
     }
-    // Trashed items are permanently gone; drop their undo entries so Undo
-    // cannot deadlock on ENOENT trying to restore deleted trash files.
-    s.history = s.history.filter((entry) => entry.actionId !== 'reject');
+    // Permanently deleted items must be removed from s.queue as well as
+    // s.history so Undo never resurfaces deleted files as broken ghost cards.
+    const purgedIndices = [];
+    for (let i = 0; i < s.index && i < s.queue.length; i += 1) {
+      if (s.decisions[s.queue[i].id] === 'reject') purgedIndices.push(i);
+    }
+    if (purgedIndices.length > 0) {
+      const purgedSet = new Set(purgedIndices);
+      const removedBefore = (pos) => purgedIndices.filter((idx) => idx < pos).length;
+      s.queue = s.queue.filter((_, idx) => !purgedSet.has(idx));
+      s.queueIds = new Set(s.queue.map((item) => item.id));
+      s.index -= removedBefore(s.index);
+      s.history = s.history
+        .filter((entry) => entry.actionId !== 'reject' && !purgedSet.has(entry.index))
+        .map((entry) => ({ ...entry, index: entry.index - removedBefore(entry.index) }));
+    } else {
+      s.history = s.history.filter((entry) => entry.actionId !== 'reject');
+    }
     persistSession(s);
     res.json(await queuePayload(s));
   })

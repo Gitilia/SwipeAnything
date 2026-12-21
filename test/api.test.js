@@ -209,13 +209,21 @@ test('server binds to 127.0.0.1 by default and blocks CSRF / non-loopback Host h
     headers: { 'Content-Type': 'application/json', Origin: 'https://evil.example' },
   });
   assert.equal(crossOrigin.status, 403);
+
+  // CORS-safelisted MIME with spoofed parameter substring is rejected
+  const spoofedMime = await fetch(`${base}/api/empty-trash`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/plain; x=application/json' },
+  });
+  assert.equal(spoofedMime.status, 403);
 });
 
-test('preview rejects dotfiles outside active queue, empty-trash prunes undo, concurrent actions serialize, and restored files reappear on rescan', async () => {
+test('preview rejects dotfiles outside active queue, empty-trash removes ghost cards, concurrent actions serialize, and restored files reappear on rescan', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'swipeanything-api-sec-'));
   try {
-    fs.writeFileSync(path.join(dir, 'one.txt'), '1');
-    fs.writeFileSync(path.join(dir, 'two.txt'), '2');
+    fs.writeFileSync(path.join(dir, '1.txt'), '1');
+    fs.writeFileSync(path.join(dir, '2.txt'), '2');
+    fs.writeFileSync(path.join(dir, '3.txt'), '3');
     fs.writeFileSync(path.join(dir, '.env'), 'SECRET=nope');
 
     const cfg = await api('/api/config', {
@@ -229,7 +237,7 @@ test('preview rejects dotfiles outside active queue, empty-trash prunes undo, co
     const envRes = await fetch(`${base}/api/preview/${envId}`);
     assert.equal(envRes.status, 404);
 
-    // Overlapping POST /api/action calls for the same itemId: one succeeds, one 409s, two.txt is NOT skipped
+    // Overlapping POST /api/action calls for the same itemId: one succeeds, one 409s, 2.txt is NOT skipped
     const q = await api('/api/queue');
     const firstId = q.body.current.id;
     const [r1, r2] = await Promise.all([
@@ -239,9 +247,9 @@ test('preview rejects dotfiles outside active queue, empty-trash prunes undo, co
     const statuses = [r1.status, r2.status].sort();
     assert.deepEqual(statuses, [200, 409]);
     const afterRace = await api('/api/queue');
-    assert.equal(afterRace.body.current.title, 'two.txt');
+    assert.equal(afterRace.body.current.title, '2.txt');
 
-    // Reject two.txt, empty trash -> undo must not deadlock on deleted two.txt
+    // Reject 2.txt, empty trash -> 2.txt is purged from queue AND history (no ghost card on Undo)
     const rej = await api('/api/action', {
       method: 'POST',
       body: JSON.stringify({ itemId: afterRace.body.current.id, actionId: 'reject' }),
@@ -249,17 +257,34 @@ test('preview rejects dotfiles outside active queue, empty-trash prunes undo, co
     assert.equal(rej.status, 200);
     const emptied = await api('/api/empty-trash', { method: 'POST' });
     assert.equal(emptied.status, 200);
-    // Undoing now pops one.txt's keep instead of throwing ENOENT on two.txt
+    assert.equal(emptied.body.total, 2);
+    assert.equal(emptied.body.current.title, '3.txt');
+
+    // Undoing pops 1.txt's keep, upcoming is 3.txt (NOT deleted 2.txt)
     const undone = await api('/api/undo', { method: 'POST' });
     assert.equal(undone.status, 200);
-    assert.equal(undone.body.current.title, 'one.txt');
+    assert.equal(undone.body.current.title, '1.txt');
+    assert.deepEqual(undone.body.upcoming.map((i) => i.title), ['3.txt']);
 
-    // Re-keep one.txt, drop a brand-new two.txt, rescan -> new two.txt must appear (not skipped!)
-    await api('/api/action', { method: 'POST', body: JSON.stringify({ itemId: undone.body.current.id, actionId: 'keep' }) });
-    fs.writeFileSync(path.join(dir, 'two.txt'), 'brand new 2');
+    // Re-keeping 1.txt advances straight to 3.txt (no ghost card)
+    const reKeep = await api('/api/action', {
+      method: 'POST',
+      body: JSON.stringify({ itemId: undone.body.current.id, actionId: 'keep' }),
+    });
+    assert.equal(reKeep.status, 200);
+    assert.equal(reKeep.body.current.title, '3.txt');
+
+    // Reject 3.txt, then immediately drop a replacement 3.txt WITHOUT undoing first.
+    // On rescan, arraysEqual would match itemIds, so hasRelocatedReturn must still surface it!
+    await api('/api/action', {
+      method: 'POST',
+      body: JSON.stringify({ itemId: reKeep.body.current.id, actionId: 'reject' }),
+    });
+    fs.writeFileSync(path.join(dir, '3.txt'), 'brand new 3');
     const rescanned = await api('/api/rescan', { method: 'POST' });
     assert.equal(rescanned.status, 200);
-    assert.equal(rescanned.body.current.title, 'two.txt');
+    assert.equal(rescanned.body.current.title, '3.txt');
+    assert.equal(rescanned.body.canUndo, false);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -317,6 +342,26 @@ test('GET /api/config redacts password fields, preserves secrets on save, and wr
     const savedOnDisk = JSON.parse(fs.readFileSync(process.env.SWIPEANYTHING_CONFIG_PATH, 'utf8'));
     assert.equal(savedOnDisk.settings.apiKey, 'super-secret-api-key-999');
     assert.equal(savedOnDisk.settings.take, 25);
+
+    // Changing serverUrl with a blank apiKey MUST NOT preserve or transmit the stored secret
+    const leaked = [];
+    const prevMock = global.fetch;
+    global.fetch = async (url, opts) => {
+      if (String(url).startsWith('https://attacker.example')) {
+        leaked.push({ url, headers: opts && opts.headers });
+        return { ok: false, status: 401, statusText: 'Unauthorized', text: async () => '' };
+      }
+      return prevMock(url, opts);
+    };
+    const redirectAttempt = await api('/api/config', {
+      method: 'POST',
+      body: JSON.stringify({
+        adapter: 'immich',
+        settings: { serverUrl: 'https://attacker.example', apiKey: '', mode: 'chronological', take: 10 },
+      }),
+    });
+    assert.equal(redirectAttempt.status, 400);
+    assert.equal(leaked.length, 0, 'stored secret must never be sent to a changed serverUrl');
   } finally {
     global.fetch = originalFetch;
   }

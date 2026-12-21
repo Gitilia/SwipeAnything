@@ -158,6 +158,17 @@ test('extractOfficePreview rejects crafted EOCD bounds and zip bombs safely', as
     bombEocd.writeUInt32LE(cenOffset, 16);
     fs.writeFileSync(bombPath, Buffer.concat([loc, nameBuf, comp, cenBuf, bombEocd]));
     await assert.rejects(() => extractOfficePreview(bombPath), /decompression limit/i);
+
+    // 3. Unclosed tag flood must run in strictly linear time (no ReDoS)
+    const redosPath = path.join(dir, 'redos.xlsx');
+    writeZip(redosPath, {
+      'xl/workbook.xml': '<workbook><sheets><sheet name="Flood" sheetId="1"/></sheets></workbook>',
+      'xl/sharedStrings.xml': '<sst>' + '<si>'.repeat(50000) + '</sst>',
+      'xl/worksheets/sheet1.xml': '<worksheet><sheetData>' + '<row>'.repeat(50000) + '</sheetData></worksheet>',
+    });
+    const t0 = Date.now();
+    await extractOfficePreview(redosPath);
+    assert.ok(Date.now() - t0 < 2000, 'linear XML scan must finish quickly on unclosed tags');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

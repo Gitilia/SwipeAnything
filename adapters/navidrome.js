@@ -331,6 +331,24 @@ class NavidromeAdapter extends Adapter {
     return out;
   }
 
+  async _ensureSafeTrashRoot() {
+    const trashRoot = path.resolve(this.musicRoot, this.trashDirName);
+    if (trashRoot === this.musicRoot || !trashRoot.startsWith(withTrailingSep(this.musicRoot))) {
+      throw new Error('Refusing to use quarantine folder outside music root');
+    }
+    const lstat = await fsp.lstat(trashRoot).catch(() => null);
+    if (lstat && (lstat.isSymbolicLink() || !lstat.isDirectory())) {
+      throw new Error(`Refusing to use symlinked or non-directory quarantine folder: ${this.trashDirName}`);
+    }
+    await fsp.mkdir(trashRoot, { recursive: true });
+    const realRoot = await fsp.realpath(this.musicRoot);
+    const realTrash = await fsp.realpath(trashRoot);
+    if (realTrash === realRoot || !realTrash.startsWith(withTrailingSep(realRoot))) {
+      throw new Error('Refusing to use quarantine folder resolving outside music root');
+    }
+    return { trashRoot, realRoot, realTrash };
+  }
+
   async init() {
     await this._login();
     await this._ensureRejectPlaylist();
@@ -339,7 +357,7 @@ class NavidromeAdapter extends Adapter {
       if (!st || !st.isDirectory()) {
         throw new Error(`Music root not found or not a directory: ${this.musicRoot}`);
       }
-      await fsp.mkdir(path.join(this.musicRoot, this.trashDirName), { recursive: true });
+      await this._ensureSafeTrashRoot();
     }
   }
 
@@ -501,23 +519,30 @@ class NavidromeAdapter extends Adapter {
     if (!src.startsWith(musicRootWithSep)) {
       throw new Error(`Refusing to quarantine path outside music root: ${rawPath}`);
     }
-    try {
-      await fsp.access(src);
-    } catch {
-      return null;
-    }
-    const realRoot = await fsp.realpath(this.musicRoot);
+    const srcLstat = await fsp.lstat(src).catch(() => null);
+    if (!srcLstat) return null;
+    const { trashRoot, realRoot, realTrash } = await this._ensureSafeTrashRoot();
     const realSrc = await fsp.realpath(src);
     if (!realSrc.startsWith(withTrailingSep(realRoot))) {
       throw new Error(`Refusing to quarantine path outside music root: ${rawPath}`);
     }
-    const trashRoot = path.resolve(this.musicRoot, this.trashDirName);
+    if (srcLstat.isSymbolicLink() || !srcLstat.isFile()) {
+      throw new Error(`Refusing to quarantine non-regular file: ${rawPath}`);
+    }
+    if (src === trashRoot || src.startsWith(withTrailingSep(trashRoot))) {
+      throw new Error(`Refusing to quarantine path inside trash folder: ${rawPath}`);
+    }
     const relPath = path.relative(this.musicRoot, src);
     const dest = path.resolve(trashRoot, relPath);
     if (!dest.startsWith(withTrailingSep(trashRoot))) {
       throw new Error(`Refusing to quarantine path outside trash folder: ${rawPath}`);
     }
-    await fsp.mkdir(path.dirname(dest), { recursive: true });
+    const destDir = path.dirname(dest);
+    await fsp.mkdir(destDir, { recursive: true });
+    const realDestDir = await fsp.realpath(destDir);
+    if (realDestDir !== realTrash && !realDestDir.startsWith(withTrailingSep(realTrash))) {
+      throw new Error(`Refusing to quarantine into symlinked trash destination: ${rawPath}`);
+    }
     await fsp.rename(src, dest);
     return { src, dest };
   }
@@ -602,10 +627,7 @@ class NavidromeAdapter extends Adapter {
     if (!this.musicRoot) {
       throw new Error('Set a local music root to permanently delete quarantined files. Reject playlist entries are cleared in Navidrome.');
     }
-    const trashRoot = path.resolve(this.musicRoot, this.trashDirName);
-    if (trashRoot === this.musicRoot || !trashRoot.startsWith(withTrailingSep(this.musicRoot))) {
-      throw new Error('Refusing to empty trash outside music root');
-    }
+    const { trashRoot } = await this._ensureSafeTrashRoot();
     await fsp.rm(trashRoot, { recursive: true, force: true });
     await fsp.mkdir(trashRoot, { recursive: true });
   }
