@@ -39,6 +39,7 @@
   let detailsCache = null;
   let prefetchTimer = null;
   const prefetchedThumbs = new Set();
+  const deckCleanups = new Set();
 
   const KEY_LABEL = {
     ArrowLeft: '←',
@@ -57,9 +58,14 @@
   };
 
   async function api(path, options) {
+    const headers = {
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'SwipeAnything',
+      ...((options && options.headers) || {}),
+    };
     const res = await fetch(path, {
-      headers: { 'Content-Type': 'application/json' },
       ...options,
+      headers,
     });
     const body = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(body.error || `Request failed: ${res.status}`);
@@ -90,8 +96,9 @@
   function renderPreview(item) {
     const wrap = document.createElement('div');
     wrap.className = 'preview';
-    const src = `/api/preview/${item.id}`;
-    const thumbSrc = `/api/thumbnail/${item.id}`;
+    const encodedId = encodeURIComponent(item.id);
+    const src = `/api/preview/${encodedId}`;
+    const thumbSrc = `/api/thumbnail/${encodedId}`;
     switch (item.previewType) {
       case 'image': {
         const img = document.createElement('img');
@@ -100,10 +107,12 @@
         img.loading = 'lazy';
         img.decoding = 'async';
         img.draggable = false;
+        let triedOriginal = false;
         img.addEventListener(
           'error',
           () => {
-            if (img.src.endsWith(thumbSrc)) {
+            if (!triedOriginal) {
+              triedOriginal = true;
               img.src = src; // fall back to the full file if a thumbnail couldn't be made
               return;
             }
@@ -240,19 +249,31 @@
 
         let objectUrl = null;
         let scrubbing = false;
+        const fetchCtrl = new AbortController();
         const revoke = () => {
           if (objectUrl) {
             URL.revokeObjectURL(objectUrl);
             objectUrl = null;
           }
         };
+        const endScrub = () => {
+          scrubbing = false;
+        };
+        const syncPlayLabel = () => {
+          playBtn.textContent = audio.paused ? 'Play' : 'Pause';
+        };
+        const cleanupAudio = () => {
+          fetchCtrl.abort();
+          revoke();
+          window.removeEventListener('pointerup', endScrub);
+          obs.disconnect();
+          deckCleanups.delete(cleanupAudio);
+        };
         const obs = new MutationObserver(() => {
-          if (!document.body.contains(wrap)) {
-            revoke();
-            obs.disconnect();
-          }
+          if (!document.body.contains(wrap)) cleanupAudio();
         });
         obs.observe(document.body, { childList: true, subtree: true });
+        deckCleanups.add(cleanupAudio);
 
         const syncLabel = () => {
           timeLabel.textContent = `${fmt(audio.currentTime)} / ${fmt(audio.duration)}`;
@@ -261,9 +282,10 @@
         seek.addEventListener('pointerdown', () => {
           scrubbing = true;
         });
-        seek.addEventListener('pointerup', () => {
-          scrubbing = false;
-        });
+        seek.addEventListener('pointerup', endScrub);
+        seek.addEventListener('pointercancel', endScrub);
+        seek.addEventListener('change', endScrub);
+        window.addEventListener('pointerup', endScrub);
         seek.addEventListener('input', () => {
           if (!Number.isFinite(audio.duration) || audio.duration <= 0) return;
           audio.currentTime = (Number(seek.value) / 1000) * audio.duration;
@@ -275,8 +297,11 @@
             seek.value = String(Math.round((audio.currentTime / audio.duration) * 1000));
           }
           syncLabel();
-          playBtn.textContent = audio.paused ? 'Play' : 'Pause';
+          syncPlayLabel();
         });
+        audio.addEventListener('play', syncPlayLabel);
+        audio.addEventListener('pause', syncPlayLabel);
+        audio.addEventListener('ended', syncPlayLabel);
         audio.addEventListener('loadedmetadata', () => {
           seek.disabled = !Number.isFinite(audio.duration);
           syncLabel();
@@ -295,7 +320,7 @@
           }
         });
 
-        fetch(src)
+        fetch(src, { signal: fetchCtrl.signal })
           .then((r) => {
             if (!r.ok) throw new Error(`HTTP ${r.status}`);
             return r.arrayBuffer().then((buf) => {
@@ -312,6 +337,7 @@
             return audio.play().catch(() => {});
           })
           .catch((err) => {
+            if (err && err.name === 'AbortError') return;
             status.textContent = `Could not load audio (${err.message || err})`;
           });
         break;
@@ -623,7 +649,6 @@
     }
     card.style.opacity = '0';
     setTimeout(() => {
-      busy = false;
       performAction(action.id);
     }, 220);
   }
@@ -859,6 +884,13 @@
   }
 
   function cleanupDeckMedia() {
+    for (const fn of [...deckCleanups]) {
+      try {
+        fn();
+      } catch {
+        // ignore
+      }
+    }
     for (const media of deckEl.querySelectorAll('video, audio')) {
       try {
         media.pause();
@@ -888,7 +920,7 @@
         prefetchedThumbs.add(item.id);
         const img = new Image();
         img.decoding = 'async';
-        img.src = `/api/thumbnail/${item.id}`;
+        img.src = `/api/thumbnail/${encodeURIComponent(item.id)}`;
       }
     }, 150);
   }
@@ -1014,7 +1046,11 @@
   }
 
   async function performAction(actionId) {
-    if (!state || !state.current) return;
+    if (!state || !state.current) {
+      busy = false;
+      return;
+    }
+    busy = true;
     const itemId = state.current.id;
     try {
       state = await api('/api/action', { method: 'POST', body: JSON.stringify({ itemId, actionId }) });
@@ -1022,16 +1058,21 @@
     } catch (err) {
       showError(err.message);
       setTimeout(refresh, 800);
+    } finally {
+      busy = false;
     }
   }
 
   async function undo() {
     if (busy) return;
+    busy = true;
     try {
       state = await api('/api/undo', { method: 'POST' });
       render();
     } catch (err) {
       showError(err.message);
+    } finally {
+      busy = false;
     }
   }
 
@@ -1148,6 +1189,7 @@
     }
 
     if (!state.current || busy) return;
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
 
     // Space is an alias for Skip even if Skip's declared key is ↓.
     if (e.key === ' ') {

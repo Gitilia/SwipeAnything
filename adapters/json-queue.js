@@ -249,12 +249,16 @@ function compileFilter(query) {
   if (!terms.length) return () => true;
   return (raw) => {
     const meta = raw.meta && typeof raw.meta === 'object' ? raw.meta : {};
+    const metaLower = {};
+    for (const [k, v] of Object.entries(meta)) {
+      metaLower[k.toLowerCase()] = v;
+    }
     const fields = { title: raw.title, subtitle: raw.subtitle, text: raw.text };
     const hay = [raw.title, raw.subtitle, raw.text, ...Object.values(meta)].map((v) => String(v ?? '')).join('\n').toLowerCase();
     return terms.every((t) => {
       let hit;
       if (t.key) {
-        const source = Object.prototype.hasOwnProperty.call(meta, t.key) ? meta[t.key] : fields[t.key];
+        const source = Object.prototype.hasOwnProperty.call(metaLower, t.key) ? metaLower[t.key] : fields[t.key];
         hit = source != null ? String(source).toLowerCase().includes(t.value) : hay.includes(`${t.key}:${t.value}`);
       } else {
         hit = hay.includes(t.value);

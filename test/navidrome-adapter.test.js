@@ -449,3 +449,47 @@ test('_api retries 401 once and then surfaces error instead of looping', async (
     }
   );
 });
+
+test('describeTrash() returns null when musicRoot is unset (playlist-only mode)', async () => {
+  const adapter = new NavidromeAdapter({
+    serverUrl: 'https://navi.example.com',
+    username: 'u',
+    password: 'p',
+  });
+  assert.equal(await adapter.describeTrash(), null);
+});
+
+test('_quarantineFile rejects directory paths and symlinked trash roots', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'swipeanything-navi-dir-'));
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'swipeanything-navi-out-'));
+  try {
+    const albumDir = path.join(root, 'Artist');
+    fs.mkdirSync(albumDir);
+    fs.writeFileSync(path.join(albumDir, 'track.mp3'), 'audio');
+
+    const adapter = new NavidromeAdapter({
+      serverUrl: 'https://navi.example.com',
+      username: 'u',
+      password: 'p',
+      musicRoot: root,
+    });
+    await assert.rejects(() => adapter._quarantineFile({ path: 'Artist' }), /non-regular file/);
+
+    // Symlinked trash folder must be rejected
+    fs.symlinkSync(outside, path.join(root, '.linked-trash'));
+    const badTrashAdapter = new NavidromeAdapter({
+      serverUrl: 'https://navi.example.com',
+      username: 'u',
+      password: 'p',
+      musicRoot: root,
+      trashDirName: '.linked-trash',
+    });
+    await assert.rejects(
+      () => badTrashAdapter._quarantineFile({ path: 'Artist/track.mp3' }),
+      /symlinked/i
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(outside, { recursive: true, force: true });
+  }
+});
