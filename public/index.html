@@ -7,12 +7,15 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,600;0,9..40,700;1,9..40,400&family=IBM+Plex+Mono:wght@400;600;700&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="style.css?v=ux-4">
 </head>
 <body>
 <div id="app">
   <header>
-    <h1>SwipeAnything</h1>
+    <div class="header-brand">
+      <h1 id="appTitle">SwipeAnything</h1>
+      <div class="source-label" id="sourceLabel"></div>
+    </div>
     <div class="header-actions">
       <button type="button" class="icon-link" id="shortcutsLink" title="Keyboard shortcuts (Shift+?)" aria-haspopup="dialog" aria-controls="shortcutsModal">?</button>
       <button type="button" class="icon-link" id="detailsLink" title="File details (i)" aria-haspopup="dialog" aria-controls="detailsSheet">Details</button>
@@ -21,18 +24,23 @@
       <a class="icon-link" href="settings.html">Settings</a>
     </div>
   </header>
-  <div class="source-label" id="sourceLabel"></div>
   <form class="filter-bar" id="filterBar" hidden>
-    <input type="search" id="filterInput" placeholder="Filter: words, key:value, -exclude" aria-label="Filter cards" autocomplete="off">
-    <select id="filterPresets" aria-label="Filter presets"><option value="">Presets</option></select>
-    <button type="submit" class="icon-link">Apply</button>
+    <input type="search" id="filterInput" placeholder="Search title, author, category, cookbook…" aria-label="Filter cards" autocomplete="off">
+    <select id="filterPresets" aria-label="Filter presets" hidden><option value="">Presets</option></select>
+    <button type="submit" class="icon-link">Filter</button>
     <button type="button" class="icon-link" id="filterClear">Clear</button>
   </form>
-  <div class="progress-track">
-    <div class="progress-fill" id="progressFill" role="progressbar" aria-label="Review progress" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0" style="width:0%"></div>
+  <div class="filter-chips" id="filterChips" hidden></div>
+  <div class="progress-row">
+    <div class="stats" id="statsLine"></div>
+    <div class="progress-track">
+      <div class="progress-fill" id="progressFill" role="progressbar" aria-label="Review progress" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0" style="width:0%"></div>
+    </div>
   </div>
-  <div class="stats" id="statsLine"></div>
   <div class="deck" id="deck"></div>
+  <div class="note-row" id="noteRow" hidden>
+    <input type="text" id="cardNote" placeholder="Add an optional note for this decision…" aria-label="Note for this card" autocomplete="off">
+  </div>
   <div class="actions-row" id="actionsRow"></div>
   <div class="organize-row" id="organizeRow" hidden></div>
   <div id="liveRegion" class="sr-only" aria-live="polite" aria-atomic="true"></div>
@@ -77,6 +85,6 @@
   </div>
 </div>
 
-<script src="app.js?v=audit-4"></script>
+<script src="app.js?v=ux-4"></script>
 </body>
 </html>

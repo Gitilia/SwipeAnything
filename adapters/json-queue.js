@@ -65,6 +65,13 @@ class JsonQueueAdapter extends Adapter {
       required: false,
       placeholder: 'tier:1 now:Other -groceries',
     },
+    {
+      key: 'sourceRoot',
+      label: 'Allowed source files root (optional folder for /api/source downloads)',
+      type: 'text',
+      required: false,
+      placeholder: '/absolute/path/to/library',
+    },
   ];
 
   static actions = DEFAULT_ACTIONS;
@@ -75,6 +82,19 @@ class JsonQueueAdapter extends Adapter {
     this.decisionsFile = settings.decisionsFile
       ? path.resolve(String(settings.decisionsFile))
       : this.queueFile.replace(/\.json$/i, '') + '.decisions.jsonl';
+    this.excludeDecisionsFile = settings.excludeDecisionsFile
+      ? path.resolve(String(settings.excludeDecisionsFile))
+      : '';
+    const rawExActions = settings.excludeActions;
+    if (Array.isArray(rawExActions)) {
+      this.excludeActions = new Set(rawExActions.map((a) => String(a).trim()).filter(Boolean));
+    } else if (typeof rawExActions === 'string' && rawExActions.trim()) {
+      this.excludeActions = new Set(rawExActions.split(',').map((a) => a.trim()).filter(Boolean));
+    } else {
+      this.excludeActions = new Set();
+    }
+    this.titleOverride = settings.titleOverride ? String(settings.titleOverride).trim() : '';
+    this.sourceRoot = settings.sourceRoot ? path.resolve(String(settings.sourceRoot)) : '';
     this.hideDecided = settings.hideDecided !== false;
     this.filter = String(settings.filter || '').trim();
     this._doc = null;
@@ -110,11 +130,12 @@ class JsonQueueAdapter extends Adapter {
     return doc;
   }
 
-  /** Latest live decision per item id (undo lines cancel the decision they reference). */
-  async readDecisions() {
+  /** Latest live decision per item id from a JSONL decisions file. */
+  async _readDecisionsFile(filePath) {
+    if (!filePath) return new Map();
     let raw = '';
     try {
-      raw = await fsp.readFile(this.decisionsFile, 'utf8');
+      raw = await fsp.readFile(filePath, 'utf8');
     } catch {
       return new Map();
     }
@@ -127,9 +148,14 @@ class JsonQueueAdapter extends Adapter {
       } catch {
         continue;
       }
-      if (rec && rec.id) latest.set(rec.id, rec);
+      if (rec && rec.id) latest.set(String(rec.id), rec);
     }
     return latest;
+  }
+
+  /** Latest live decision per item id (undo lines cancel the decision they reference). */
+  async readDecisions() {
+    return this._readDecisionsFile(this.decisionsFile);
   }
 
   async init() {
@@ -144,6 +170,9 @@ class JsonQueueAdapter extends Adapter {
 
   async list() {
     const decided = this.hideDecided ? await this.readDecisions() : new Map();
+    const partnerDecided = this.excludeDecisionsFile
+      ? await this._readDecisionsFile(this.excludeDecisionsFile)
+      : new Map();
     const match = compileFilter(this.filter);
     const items = [];
     for (const raw of this._doc.items) {
@@ -151,20 +180,36 @@ class JsonQueueAdapter extends Adapter {
       const id = String(raw.id);
       this._byId.set(id, raw);
       if (decided.has(id)) continue;
+      const partnerRec = partnerDecided.get(id);
+      if (partnerRec && (this.excludeActions.size === 0 || this.excludeActions.has(String(partnerRec.action)))) {
+        continue;
+      }
       if (!match(raw)) continue;
+      const hasImage = typeof raw.image === 'string' && raw.image.trim().length > 0;
+      const hasText = Boolean(raw.text);
+      const previewType = hasImage && hasText ? 'image-text' : hasImage ? 'image' : hasText ? 'text' : 'none';
+      const safeLinks = Array.isArray(raw.links)
+        ? raw.links
+            .filter((l) => l && l.label && isSafeLinkUrl(l.url))
+            .map((l) => ({ label: String(l.label), url: String(l.url).trim() }))
+        : [];
       items.push({
         id,
         title: String(raw.title || id),
         subtitle: raw.subtitle ? String(raw.subtitle) : undefined,
-        previewType: raw.text ? 'text' : 'none',
+        previewType,
         meta: raw.meta && typeof raw.meta === 'object' ? raw.meta : undefined,
+        links: safeLinks.length ? safeLinks : undefined,
       });
     }
     return items;
   }
 
-  async applyAction(item, actionId) {
+  async applyAction(item, actionId, meta) {
     const rec = { ts: new Date().toISOString(), id: item.id, action: actionId };
+    if (meta && typeof meta.note === 'string' && meta.note.trim()) {
+      rec.note = meta.note.trim();
+    }
     await fsp.appendFile(this.decisionsFile, JSON.stringify(rec) + '\n');
     return rec;
   }
@@ -201,13 +246,140 @@ class JsonQueueAdapter extends Adapter {
     return true;
   }
 
+  async _pipeFile(realTarget, res) {
+    return new Promise((resolve, reject) => {
+      const stream = fs.createReadStream(realTarget);
+      let done = false;
+      const finish = (err) => {
+        if (done) return;
+        done = true;
+        res.off('finish', onFinish);
+        res.off('close', onClose);
+        if (err) {
+          stream.destroy();
+          if (res.headersSent) {
+            if (!res.destroyed) res.destroy(err);
+            resolve(true);
+          } else {
+            reject(err);
+          }
+        } else {
+          resolve(true);
+        }
+      };
+      const onFinish = () => finish();
+      const onClose = () => {
+        if (!stream.destroyed) stream.destroy();
+        finish();
+      };
+      stream.on('error', finish);
+      res.on('finish', onFinish);
+      res.on('close', onClose);
+      stream.pipe(res);
+    });
+  }
+
+  async streamThumbnail(itemId, res) {
+    const raw = this._byId.get(itemId);
+    if (!raw || typeof raw.image !== 'string' || !raw.image.trim()) return false;
+    const queueDir = path.resolve(path.dirname(this.queueFile));
+    const resolved = path.isAbsolute(raw.image)
+      ? path.resolve(raw.image)
+      : path.resolve(queueDir, raw.image);
+    const rel = path.relative(queueDir, resolved);
+    if (rel.startsWith('..') || path.isAbsolute(rel)) return false;
+    const mimeMap = {
+      '.jpg': 'image/jpeg',
+      '.jpeg': 'image/jpeg',
+      '.png': 'image/png',
+      '.webp': 'image/webp',
+      '.gif': 'image/gif',
+    };
+    try {
+      const realQueueDir = await fsp.realpath(queueDir);
+      const realTarget = await fsp.realpath(resolved);
+      const realRel = path.relative(realQueueDir, realTarget);
+      if (realRel.startsWith('..') || path.isAbsolute(realRel)) return false;
+      const ext = path.extname(realTarget).toLowerCase();
+      const mime = mimeMap[ext];
+      if (!mime) return false;
+      const st = await fsp.stat(realTarget);
+      if (!st.isFile()) return false;
+      res.set('Cache-Control', 'public, max-age=86400');
+      res.type(mime);
+      return await this._pipeFile(realTarget, res);
+    } catch {
+      return false;
+    }
+  }
+
+  async streamSource(itemId, res) {
+    const raw = this._byId.get(itemId);
+    if (!raw || typeof raw.sourceFile !== 'string' || !raw.sourceFile.trim()) return false;
+    const queueDir = path.resolve(path.dirname(this.queueFile));
+    // Only trust server-configured roots (queueDir and settings.sourceRoot), never _doc.sourceRoot.
+    const allowedRoots = [queueDir];
+    if (this.sourceRoot) allowedRoots.push(this.sourceRoot);
+    const baseDir = this.sourceRoot || queueDir;
+    const resolved = path.isAbsolute(raw.sourceFile)
+      ? path.resolve(raw.sourceFile)
+      : path.resolve(baseDir, raw.sourceFile);
+    const mimeMap = {
+      '.pdf': { mime: 'application/pdf', inline: true },
+      '.epub': { mime: 'application/epub+zip', inline: false },
+      '.cbz': { mime: 'application/vnd.comicbook+zip', inline: false },
+      '.mobi': { mime: 'application/x-mobipocket-ebook', inline: false },
+      '.azw3': { mime: 'application/vnd.amazon.ebook', inline: false },
+    };
+    try {
+      const realTarget = await fsp.realpath(resolved);
+      let insideAllowed = false;
+      for (const root of allowedRoots) {
+        try {
+          const realRoot = await fsp.realpath(root);
+          const rel = path.relative(realRoot, realTarget);
+          if (!rel.startsWith('..') && !path.isAbsolute(rel)) {
+            insideAllowed = true;
+            break;
+          }
+        } catch {
+          // root may not exist
+        }
+      }
+      if (!insideAllowed) return false;
+      // Validate extension after realpath so symlinks cannot bypass the allowlist
+      const ext = path.extname(realTarget).toLowerCase();
+      const spec = mimeMap[ext];
+      if (!spec) return false;
+      const st = await fsp.stat(realTarget);
+      if (!st.isFile()) return false;
+      const rawBase = path.basename(realTarget);
+      const asciiBase = rawBase.replace(/[^\x20-\x7e]|["\\]/g, '_');
+      const utf8Base = encodeURIComponent(rawBase);
+      const disp = spec.inline ? 'inline' : 'attachment';
+      res.set('Cache-Control', 'private, max-age=3600');
+      res.set('Content-Disposition', `${disp}; filename="${asciiBase}"; filename*=UTF-8''${utf8Base}`);
+      if (spec.inline && spec.mime === 'application/pdf') {
+        res.set('Content-Security-Policy', "default-src 'none'; object-src 'self'; frame-ancestors 'self'");
+      }
+      res.type(spec.mime);
+      return await this._pipeFile(realTarget, res);
+    } catch {
+      return false;
+    }
+  }
+
   async getDetails(itemId) {
     const raw = this._byId.get(itemId);
     if (!raw) return { fields: [], actions: [] };
     const fields = Array.isArray(raw.details)
       ? raw.details
           .filter((f) => f && f.label && f.value != null && f.value !== '')
-          .map((f) => ({ label: String(f.label), value: String(f.value) }))
+          .map((f) => ({
+            label: String(f.label),
+            value: String(f.value),
+            ...(isSafeLinkUrl(f.url) ? { url: String(f.url).trim() } : {}),
+          }))
       : [];
     return { fields, actions: [] };
   }
@@ -217,13 +389,14 @@ class JsonQueueAdapter extends Adapter {
     return {
       supportsDetails: true,
       supportsFilter: true,
+      supportsNotes: true,
       filter: this.filter,
       filterPresets: presets.filter((f) => f && f.label && typeof f.query === 'string'),
     };
   }
 
   describeSource() {
-    const label = this._doc && this._doc.title ? this._doc.title : path.basename(this.queueFile);
+    const label = this.titleOverride || (this._doc && this._doc.title ? this._doc.title : path.basename(this.queueFile));
     return `${label} (JSON queue)${this.filter ? ` · filter: ${this.filter}` : ''}`;
   }
 }
@@ -268,4 +441,10 @@ function compileFilter(query) {
   };
 }
 
-module.exports = { JsonQueueAdapter, DEFAULT_ACTIONS, compileFilter };
+function isSafeLinkUrl(url) {
+  if (typeof url !== 'string') return false;
+  const s = url.trim();
+  return s.startsWith('https://') || s.startsWith('http://') || s.startsWith('/api/source/');
+}
+
+module.exports = { JsonQueueAdapter, DEFAULT_ACTIONS, compileFilter, isSafeLinkUrl };

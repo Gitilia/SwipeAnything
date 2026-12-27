@@ -25,7 +25,10 @@
   const filterBarEl = document.getElementById('filterBar');
   const filterInputEl = document.getElementById('filterInput');
   const filterPresetsEl = document.getElementById('filterPresets');
+  const filterChipsEl = document.getElementById('filterChips');
   const filterClearEl = document.getElementById('filterClear');
+  const noteRowEl = document.getElementById('noteRow');
+  const cardNoteEl = document.getElementById('cardNote');
   let presetsKey = '';
 
   const DRAG_THRESHOLD = 110;
@@ -72,9 +75,135 @@
     return body;
   }
 
-  function fmtMeta(meta) {
+  function fmtMetaBadges(meta) {
     if (!meta) return [];
-    return Object.entries(meta).map(([key, value]) => `${key}: ${value}`);
+    const out = [];
+    for (const [key, value] of Object.entries(meta)) {
+      if (value === undefined || value === null || value === '') continue;
+      const v = String(value);
+      if (key === 'nightshift') {
+        out.push({
+          text: v === 'ready' ? 'NightShift Ready' : 'Needs Convert',
+          cls: v === 'ready' ? 'badge-good' : 'badge-warn',
+        });
+      } else if (key === 'photo') {
+        out.push({
+          text: v === 'dish' ? 'Dish Photo' : 'Cookbook Cover',
+          cls: v === 'dish' ? 'badge-good' : '',
+        });
+      } else if (key === 'ingredients') {
+        out.push({ text: `${v} ingredients`, cls: '' });
+      } else if (key === 'steps') {
+        out.push({ text: `${v} steps`, cls: '' });
+      } else if (key === 'page' || key === 'location') {
+        out.push({ text: v, cls: 'badge-loc' });
+      } else if (key === 'chapter') {
+        out.push({ text: v, cls: '' });
+      } else if (key === 'category' || key === 'format' || key === 'size' || key === 'cookbook' || key === 'yield') {
+        out.push({ text: v, cls: '' });
+      } else {
+        out.push({ text: `${key}: ${v}`, cls: '' });
+      }
+    }
+    return out;
+  }
+
+  function isSafeHref(url) {
+    if (typeof url !== 'string') return false;
+    const s = url.trim();
+    return s.startsWith('https://') || s.startsWith('http://') || s.startsWith('/api/source/');
+  }
+
+  function cleanActionLabel(label) {
+    return String(label || '').replace(/[\u2190-\u2193]/g, '').trim();
+  }
+
+  const DOC_HEADING_RE = /^(ABOUT THIS BOOK|CONTENTS|PREVIEW|INGREDIENTS|INSTRUCTIONS|DIRECTIONS|METHOD|NOTES)$/i;
+
+  function renderFormattedText(container, rawText, item) {
+    container.textContent = '';
+    const normStr = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+    const normTitle = normStr(item && item.title);
+    const normSub = normStr(item && item.subtitle);
+
+    const lines = String(rawText || '').slice(0, 20000).split(/\r?\n/);
+    // Skip redundant top header block already shown in split-header
+    let idx = 0;
+    while (idx < Math.min(lines.length, 5)) {
+      const ln = lines[idx].trim();
+      if (!ln) {
+        idx++;
+        continue;
+      }
+      const nl = normStr(ln);
+      if (
+        (normTitle && nl === normTitle) ||
+        (normSub && (nl === normSub || nl === `by ${normSub}`)) ||
+        /^by\s+/i.test(ln) ||
+        /^from:\s+/i.test(ln) ||
+        /·\s*(epub|pdf|azw3|mobi|djvu)\s*·/i.test(ln)
+      ) {
+        idx++;
+        continue;
+      }
+      break;
+    }
+
+    for (; idx < lines.length; idx++) {
+      const ln = lines[idx].trim();
+      if (!ln) continue;
+
+      if (DOC_HEADING_RE.test(ln)) {
+        const h = document.createElement('div');
+        h.className = 'doc-heading';
+        h.textContent = ln;
+        container.appendChild(h);
+        continue;
+      }
+
+      if (ln.startsWith('• ') || ln.startsWith('- ')) {
+        const b = document.createElement('div');
+        b.className = 'doc-bullet';
+        b.textContent = ln.slice(2).trim();
+        container.appendChild(b);
+        continue;
+      }
+
+      const stepMatch = ln.match(/^(\d+)\.\s+(.*)$/);
+      if (stepMatch) {
+        const row = document.createElement('div');
+        row.className = 'doc-step';
+        const num = document.createElement('span');
+        num.className = 'doc-step-num';
+        num.textContent = `${stepMatch[1]}.`;
+        const txt = document.createElement('span');
+        txt.textContent = stepMatch[2];
+        row.appendChild(num);
+        row.appendChild(txt);
+        container.appendChild(row);
+        continue;
+      }
+
+      if (ln.endsWith(':') && ln.length < 52) {
+        const sh = document.createElement('div');
+        sh.className = 'doc-subhead';
+        sh.textContent = ln;
+        container.appendChild(sh);
+        continue;
+      }
+
+      const p = document.createElement('p');
+      p.className = 'doc-para';
+      p.textContent = ln;
+      container.appendChild(p);
+    }
+
+    if (!container.childNodes.length) {
+      const p = document.createElement('p');
+      p.className = 'doc-loading';
+      p.textContent = 'No text preview available.';
+      container.appendChild(p);
+    }
   }
 
   function keyGlyph(key) {
@@ -486,6 +615,37 @@
         wrap.appendChild(statusBadge);
         break;
       }
+      case 'image-text': {
+        wrap.classList.add('image-text-preview');
+        const imgPane = document.createElement('div');
+        imgPane.className = 'image-text-media';
+        const img = document.createElement('img');
+        img.src = thumbSrc;
+        img.alt = item.title;
+        img.loading = 'lazy';
+        img.decoding = 'async';
+        img.draggable = false;
+        img.addEventListener('error', () => {
+          imgPane.remove();
+          wrap.classList.remove('image-text-preview');
+        }, { once: true });
+        imgPane.appendChild(img);
+        wrap.appendChild(imgPane);
+
+        const pre = document.createElement('pre');
+        pre.className = 'image-text-body';
+        pre.textContent = 'Loading preview...';
+        wrap.appendChild(pre);
+        fetch(src)
+          .then((r) => r.text())
+          .then((text) => {
+            pre.textContent = text.slice(0, 4000);
+          })
+          .catch(() => {
+            pre.textContent = '(preview unavailable)';
+          });
+        break;
+      }
       case 'text': {
         const pre = document.createElement('pre');
         pre.textContent = 'Loading preview...';
@@ -514,7 +674,8 @@
     card.className = 'card';
     card.setAttribute('role', 'group');
     card.setAttribute('aria-label', `${position.index} of ${position.total}: ${item.title}`);
-    card.appendChild(renderPreview(item));
+
+    const isSplit = item.previewType === 'image-text' || item.previewType === 'text';
 
     const title = document.createElement('div');
     title.className = 'title';
@@ -525,26 +686,106 @@
       e.stopPropagation();
       toggleDetails();
     });
-    card.appendChild(title);
 
+    let subtitleEl = null;
     if (item.subtitle) {
-      const subtitle = document.createElement('div');
-      subtitle.className = 'subtitle';
-      subtitle.textContent = item.subtitle;
-      card.appendChild(subtitle);
+      subtitleEl = document.createElement('div');
+      subtitleEl.className = 'subtitle';
+      subtitleEl.textContent = item.subtitle;
     }
 
-    const metaEntries = fmtMeta(item.meta);
-    if (metaEntries.length) {
-      const row = document.createElement('div');
-      row.className = 'meta-row';
-      for (const entry of metaEntries) {
+    let metaRowEl = null;
+    const metaBadges = fmtMetaBadges(item.meta);
+    const itemLinks = Array.isArray(item.links) ? item.links : [];
+    if (metaBadges.length || itemLinks.length) {
+      metaRowEl = document.createElement('div');
+      metaRowEl.className = 'meta-row';
+      for (const b of metaBadges) {
         const badge = document.createElement('span');
-        badge.className = 'meta-badge';
-        badge.textContent = entry;
-        row.appendChild(badge);
+        badge.className = b.cls ? `meta-badge ${b.cls}` : 'meta-badge';
+        badge.textContent = b.text;
+        metaRowEl.appendChild(badge);
       }
-      card.appendChild(row);
+      for (const lnk of itemLinks) {
+        if (!lnk || !lnk.label || !isSafeHref(lnk.url)) continue;
+        const a = document.createElement('a');
+        a.className = 'meta-badge badge-link';
+        a.href = lnk.url.trim();
+        a.target = '_blank';
+        a.rel = 'noopener noreferrer';
+        a.textContent = lnk.label;
+        for (const evt of ['pointerdown', 'pointermove', 'pointerup', 'click', 'touchstart']) {
+          a.addEventListener(evt, (e) => e.stopPropagation());
+        }
+        metaRowEl.appendChild(a);
+      }
+    }
+
+    if (isSplit) {
+      card.classList.add('card-split');
+      const encodedId = encodeURIComponent(item.id);
+      const src = `/api/preview/${encodedId}`;
+      const thumbSrc = `/api/thumbnail/${encodedId}`;
+
+      if (item.previewType === 'image-text') {
+        const media = document.createElement('div');
+        media.className = 'split-media';
+        const img = document.createElement('img');
+        img.src = thumbSrc;
+        img.alt = item.title;
+        img.loading = 'eager';
+        img.decoding = 'async';
+        img.draggable = false;
+        img.addEventListener(
+          'error',
+          () => {
+            media.remove();
+            card.classList.add('no-media');
+          },
+          { once: true }
+        );
+        media.appendChild(img);
+        card.appendChild(media);
+      } else {
+        card.classList.add('no-media');
+      }
+
+      const content = document.createElement('div');
+      content.className = 'split-content';
+
+      const header = document.createElement('div');
+      header.className = 'split-header';
+      header.appendChild(title);
+      if (subtitleEl) header.appendChild(subtitleEl);
+      if (metaRowEl) header.appendChild(metaRowEl);
+      content.appendChild(header);
+
+      const body = document.createElement('div');
+      body.className = 'split-body';
+      const loading = document.createElement('div');
+      loading.className = 'doc-loading';
+      loading.textContent = 'Loading preview…';
+      body.appendChild(loading);
+      content.appendChild(body);
+      card.appendChild(content);
+
+      fetch(src)
+        .then((r) => r.text())
+        .then((text) => {
+          renderFormattedText(body, text, item);
+        })
+        .catch(() => {
+          body.textContent = '';
+          const err = document.createElement('div');
+          err.className = 'doc-loading';
+          err.textContent = '(preview unavailable)';
+          body.appendChild(err);
+        });
+    } else {
+      card.appendChild(renderPreview(item));
+      card.appendChild(title);
+      if (subtitleEl) card.appendChild(subtitleEl);
+      if (metaRowEl) card.appendChild(metaRowEl);
     }
 
     for (const dir of ['left', 'right']) {
@@ -553,7 +794,7 @@
       const stamp = document.createElement('div');
       stamp.className = `stamp ${dir}`;
       stamp.dataset.direction = dir;
-      stamp.textContent = action.label;
+      stamp.textContent = cleanActionLabel(action.label);
       stamp.setAttribute('aria-hidden', 'true');
       card.appendChild(stamp);
     }
@@ -573,7 +814,7 @@
 
     function onPointerDown(e) {
       if (busy) return;
-      if (e.target.closest('audio, video, input, textarea, select, button, a, .preview')) return;
+      if (e.target.closest('audio, video, input, textarea, select, button, a, .preview, .split-body')) return;
       dragging = { startX: e.clientX, startY: e.clientY, dx: 0 };
       card.setPointerCapture(e.pointerId);
     }
@@ -668,15 +909,16 @@
     const btn = document.createElement('button');
     btn.className = className;
     btn.type = 'button';
-    btn.title = action.destPath ? `${action.label}\n${action.destPath}` : action.label;
-    btn.setAttribute('aria-label', `${action.label}, ${keySpoken(action.key)}`);
-    if (action.id === 'keep') btn.classList.add('keep');
-    if (action.isDestructive) btn.classList.add('reject');
-    if (action.id === 'skip') btn.classList.add('skip');
+    const displayLabel = cleanActionLabel(action.label);
+    btn.title = action.destPath ? `${displayLabel}\n${action.destPath}` : displayLabel;
+    btn.setAttribute('aria-label', `${displayLabel}, ${keySpoken(action.key)}`);
+    if (action.id === 'keep' || action.direction === 'right') btn.classList.add('keep');
+    if (action.isDestructive || action.direction === 'left') btn.classList.add('reject');
+    if (action.id === 'skip' || action.direction === 'down') btn.classList.add('skip');
 
     const label = document.createElement('span');
     label.className = 'action-label';
-    label.textContent = action.label;
+    label.textContent = displayLabel;
     label.setAttribute('aria-hidden', 'true');
 
     const key = document.createElement('span');
@@ -684,8 +926,13 @@
     key.textContent = keyGlyph(action.key);
     key.setAttribute('aria-hidden', 'true');
 
-    btn.appendChild(label);
-    btn.appendChild(key);
+    if (action.direction === 'left') {
+      btn.appendChild(key);
+      btn.appendChild(label);
+    } else {
+      btn.appendChild(label);
+      btn.appendChild(key);
+    }
     btn.addEventListener('click', () => triggerAction(action.id));
     return btn;
   }
@@ -708,7 +955,17 @@
       const dt = document.createElement('dt');
       dt.textContent = field.label;
       const dd = document.createElement('dd');
-      dd.textContent = field.value;
+      if (isSafeHref(field.url)) {
+        const a = document.createElement('a');
+        a.className = 'details-link';
+        a.href = field.url.trim();
+        a.target = '_blank';
+        a.rel = 'noopener noreferrer';
+        a.textContent = field.value;
+        dd.appendChild(a);
+      } else {
+        dd.textContent = field.value;
+      }
       row.appendChild(dt);
       row.appendChild(dd);
       detailsListEl.appendChild(row);
@@ -775,9 +1032,10 @@
     const primary = (actions || []).filter((a) => a.group !== 'organize');
     const organize = (actions || []).filter((a) => a.group === 'organize');
 
-    for (const action of primary) {
-      actionsRowEl.appendChild(makeActionButton(action, 'action-btn'));
-    }
+    // Natural directional order: left (Pass) -> down (Later) -> Undo -> right (Keep/Add/Save)
+    const leftActions = primary.filter((a) => a.direction === 'left');
+    const midActions = primary.filter((a) => a.direction !== 'left' && a.direction !== 'right');
+    const rightActions = primary.filter((a) => a.direction === 'right');
 
     const undoBtn = document.createElement('button');
     undoBtn.type = 'button';
@@ -795,7 +1053,17 @@
     undoBtn.appendChild(undoLabel);
     undoBtn.appendChild(undoKey);
     undoBtn.addEventListener('click', undo);
+
+    for (const action of leftActions) {
+      actionsRowEl.appendChild(makeActionButton(action, 'action-btn'));
+    }
+    for (const action of midActions) {
+      actionsRowEl.appendChild(makeActionButton(action, 'action-btn'));
+    }
     actionsRowEl.appendChild(undoBtn);
+    for (const action of rightActions) {
+      actionsRowEl.appendChild(makeActionButton(action, 'action-btn'));
+    }
 
     if (organize.length) {
       organizeRowEl.hidden = false;
@@ -856,8 +1124,12 @@
   function renderFilterBar() {
     const ui = (state && state.ui) || {};
     filterBarEl.hidden = !ui.supportsFilter;
-    if (!ui.supportsFilter) return;
-    if (document.activeElement !== filterInputEl) filterInputEl.value = ui.filter || '';
+    if (!ui.supportsFilter) {
+      if (filterChipsEl) filterChipsEl.hidden = true;
+      return;
+    }
+    const activeFilter = (ui.filter || '').trim();
+    if (document.activeElement !== filterInputEl) filterInputEl.value = activeFilter;
     const presets = ui.filterPresets || [];
     const key = JSON.stringify(presets);
     if (key !== presetsKey) {
@@ -869,13 +1141,36 @@
         opt.textContent = p.label;
         filterPresetsEl.appendChild(opt);
       }
-      filterPresetsEl.hidden = presets.length === 0;
+      filterPresetsEl.hidden = true;
+    }
+    if (filterChipsEl) {
+      filterChipsEl.hidden = presets.length === 0;
+      if (presets.length > 0) {
+        filterChipsEl.innerHTML = '';
+        const allChip = document.createElement('button');
+        allChip.type = 'button';
+        allChip.className = activeFilter === '' ? 'filter-chip active' : 'filter-chip';
+        allChip.textContent = 'All';
+        allChip.addEventListener('click', () => applyFilter(''));
+        filterChipsEl.appendChild(allChip);
+
+        for (const p of presets) {
+          const chip = document.createElement('button');
+          chip.type = 'button';
+          const isActive = activeFilter.toLowerCase() === String(p.query || '').trim().toLowerCase();
+          chip.className = isActive ? 'filter-chip active' : 'filter-chip';
+          chip.textContent = p.label;
+          chip.addEventListener('click', () => applyFilter(isActive ? '' : p.query));
+          filterChipsEl.appendChild(chip);
+        }
+      }
     }
   }
 
   async function applyFilter(query) {
     try {
       state = await api('/api/filter', { method: 'POST', body: JSON.stringify({ filter: query }) });
+      if (cardNoteEl) cardNoteEl.value = '';
       render();
       announce(`Filter applied. ${state.total - state.reviewed} cards.`);
     } catch (err) {
@@ -908,8 +1203,8 @@
       prefetchTimer = null;
     }
     const candidates = (upcoming || [])
-      .filter((item) => item && (item.previewType === 'image' || item.previewType === 'video' || item.previewType === 'pdf'))
-      .slice(0, 2);
+      .filter((item) => item && (item.previewType === 'image' || item.previewType === 'image-text' || item.previewType === 'video' || item.previewType === 'pdf'))
+      .slice(0, 3);
     if (!candidates.length) return;
 
     prefetchTimer = setTimeout(() => {
@@ -949,6 +1244,7 @@
       });
       empty.appendChild(summary);
       deckEl.appendChild(empty);
+      if (noteRowEl) noteRowEl.hidden = true;
       renderActionsRow([]);
       closeDetailsPanel({ silent: true });
       announce(`All done. ${state.total} items reviewed.`);
@@ -957,6 +1253,9 @@
     const position = { index: state.reviewed + 1, total: state.total };
     const card = renderCard(state.current, state.actions, position);
     deckEl.appendChild(card);
+    if (noteRowEl) {
+      noteRowEl.hidden = !(state.ui && state.ui.supportsNotes);
+    }
     renderActionsRow(state.actions);
     announce(`Item ${position.index} of ${position.total}: ${state.current.title}`);
     prefetchUpcomingThumbnails(state.upcoming);
@@ -1035,6 +1334,7 @@
   async function refresh() {
     try {
       state = await api('/api/queue');
+      if (cardNoteEl) cardNoteEl.value = '';
       render();
     } catch (err) {
       if (String(err.message).includes('Not configured')) {
@@ -1052,8 +1352,11 @@
     }
     busy = true;
     const itemId = state.current.id;
+    const note = cardNoteEl ? cardNoteEl.value.trim() : '';
     try {
-      state = await api('/api/action', { method: 'POST', body: JSON.stringify({ itemId, actionId }) });
+      const payload = note ? { itemId, actionId, note } : { itemId, actionId };
+      state = await api('/api/action', { method: 'POST', body: JSON.stringify(payload) });
+      if (cardNoteEl) cardNoteEl.value = '';
       render();
     } catch (err) {
       showError(err.message);
@@ -1068,6 +1371,7 @@
     busy = true;
     try {
       state = await api('/api/undo', { method: 'POST' });
+      if (cardNoteEl) cardNoteEl.value = state.restoredNote || '';
       render();
     } catch (err) {
       showError(err.message);
@@ -1079,6 +1383,7 @@
   rescanLink.addEventListener('click', async () => {
     try {
       state = await api('/api/rescan', { method: 'POST' });
+      if (cardNoteEl) cardNoteEl.value = '';
       render();
     } catch (err) {
       showError(err.message);
@@ -1093,6 +1398,7 @@
     if (!ok) return;
     try {
       state = await api('/api/empty-trash', { method: 'POST' });
+      if (cardNoteEl) cardNoteEl.value = '';
       render();
       announce('Trash emptied.');
     } catch (err) {
@@ -1116,6 +1422,20 @@
     filterInputEl.value = '';
     applyFilter('');
   });
+
+  if (cardNoteEl) {
+    cardNoteEl.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+        e.preventDefault();
+        const rightAction = state && (state.actions || []).find((a) => a.direction === 'right');
+        cardNoteEl.blur();
+        if (rightAction) triggerAction(rightAction.id);
+      } else if (e.key === 'Enter') {
+        e.preventDefault();
+        cardNoteEl.blur();
+      }
+    });
+  }
 
   shortcutsLink.addEventListener('click', () => {
     toggleShortcuts();

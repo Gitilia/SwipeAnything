@@ -132,3 +132,210 @@ test('filter: words, key:value on meta, and -exclude', async () => {
   assert.deepEqual(hints.filterPresets, [{ label: 'Tier 1', query: 'tier:1' }]);
   fs.rmSync(dir, { recursive: true, force: true });
 });
+
+test('image-text previewType and streamThumbnail serve images inside queue dir only', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'swipeanything-jq-img-'));
+  const imgDir = path.join(dir, 'images');
+  fs.mkdirSync(imgDir);
+  const imgPath = path.join(imgDir, 'cover.jpg');
+  fs.writeFileSync(imgPath, Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+  const outsidePath = path.join(os.tmpdir(), `outside-${Date.now()}.jpg`);
+  fs.writeFileSync(outsidePath, Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+
+  const file = path.join(dir, 'queue.json');
+  fs.writeFileSync(
+    file,
+    JSON.stringify({
+      items: [
+        { id: 'both', title: 'Book', text: 'Blurb', image: 'images/cover.jpg' },
+        { id: 'imgonly', title: 'Photo', image: imgPath },
+        { id: 'escape', title: 'Escape', text: 'Nope', image: outsidePath },
+      ],
+    })
+  );
+
+  const adapter = new JsonQueueAdapter({ queueFile: file });
+  await adapter.init();
+  const items = await adapter.list();
+  assert.equal(items.find((i) => i.id === 'both').previewType, 'image-text');
+  assert.equal(items.find((i) => i.id === 'imgonly').previewType, 'image');
+
+  const { PassThrough } = require('node:stream');
+  const makeRes = () => {
+    const out = new PassThrough();
+    const chunks = [];
+    out.on('data', (c) => chunks.push(c));
+    out.headers = {};
+    out.set = (k, v) => { out.headers[k] = v; return out; };
+    out.type = (m) => { out.mime = m; return out; };
+    out.body = () => Buffer.concat(chunks);
+    return out;
+  };
+
+  const resOk = makeRes();
+  assert.equal(await adapter.streamThumbnail('both', resOk), true);
+  assert.equal(resOk.mime, 'image/jpeg');
+  assert.deepEqual(resOk.body(), Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+
+  const resAbs = makeRes();
+  assert.equal(await adapter.streamThumbnail('imgonly', resAbs), true);
+
+  const resEscape = makeRes();
+  assert.equal(await adapter.streamThumbnail('escape', resEscape), false);
+
+  fs.rmSync(dir, { recursive: true, force: true });
+  fs.rmSync(outsidePath, { force: true });
+});
+
+test('excludeDecisionsFile hides only partner-claimed actions while keeping partner passes visible', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'swipeanything-jq-pair-'));
+  const file = path.join(dir, 'books.json');
+  const aliceDec = path.join(dir, 'alice.decisions.jsonl');
+  const bobDec = path.join(dir, 'bob.decisions.jsonl');
+  fs.writeFileSync(
+    file,
+    JSON.stringify({
+      title: 'Shared Books',
+      items: [
+        { id: 'b1', title: 'Claimed by Alice', text: 'x' },
+        { id: 'b2', title: 'Passed by Alice', text: 'y' },
+        { id: 'b3', title: 'Untouched', text: 'z' },
+      ],
+    })
+  );
+
+  const alice = new JsonQueueAdapter({
+    queueFile: file,
+    decisionsFile: aliceDec,
+    excludeDecisionsFile: bobDec,
+    excludeActions: ['claim'],
+    titleOverride: 'Books → Alice',
+  });
+  const bob = new JsonQueueAdapter({
+    queueFile: file,
+    decisionsFile: bobDec,
+    excludeDecisionsFile: aliceDec,
+    excludeActions: ['claim'],
+    titleOverride: 'Books → Bob',
+  });
+  await alice.init();
+  await bob.init();
+
+  assert.equal(bob.describeSource(), 'Books → Bob (JSON queue)');
+
+  const recClaim = await alice.applyAction({ id: 'b1' }, 'claim');
+  await alice.applyAction({ id: 'b2' }, 'pass');
+
+  // Alice hid both b1 and b2; Bob sees b2 (Alice passed) and b3, NOT b1 (Alice claimed)
+  assert.deepEqual((await alice.list()).map((i) => i.id), ['b3']);
+  assert.deepEqual((await bob.list()).map((i) => i.id), ['b2', 'b3']);
+
+  // If Alice undoes claiming b1, it reappears for both
+  await alice.undo(recClaim);
+  assert.deepEqual((await bob.list()).map((i) => i.id), ['b1', 'b2', 'b3']);
+
+  // Notes are persisted in the JSONL decision record and uiHints enables note input
+  assert.equal(alice.uiHints().supportsNotes, true);
+  const recWithNote = await alice.applyAction({ id: 'b3' }, 'claim', { note: 'focus on ch 3' });
+  assert.equal(recWithNote.note, 'focus on ch 3');
+  const latest = await alice.readDecisions();
+  assert.equal(latest.get('b3').note, 'focus on ch 3');
+
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('links sanitization and streamSource containment serve books safely', async () => {
+  const { PassThrough } = require('stream');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'swipeanything-jq-src-'));
+  const booksRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'swipeanything-books-'));
+  const outsidePdf = path.join(os.tmpdir(), `outside-book-${Date.now()}.pdf`);
+  const unicodePdf = 'Crème Brûlée — Chef’s Edition.pdf';
+  fs.writeFileSync(path.join(booksRoot, 'demo.pdf'), Buffer.from('%PDF-1.4\n'));
+  fs.writeFileSync(path.join(booksRoot, unicodePdf), Buffer.from('%PDF-1.4\n'));
+  fs.writeFileSync(path.join(booksRoot, 'demo.epub'), Buffer.from('PK\x03\x04'));
+  fs.writeFileSync(path.join(booksRoot, 'secret.env'), 'SECRET=1\n');
+  fs.symlinkSync(path.join(booksRoot, 'secret.env'), path.join(booksRoot, 'fake.pdf'));
+  fs.writeFileSync(outsidePdf, Buffer.from('%PDF-1.4\n'));
+
+  const file = path.join(dir, 'recipes.json');
+  fs.writeFileSync(
+    file,
+    JSON.stringify({
+      title: 'Recipes',
+      // Untrusted queue-file sourceRoot must NOT widen allowedRoots
+      sourceRoot: '/',
+      items: [
+        {
+          id: 'r1',
+          title: 'Soup',
+          text: 'Recipe text',
+          sourceFile: 'demo.pdf',
+          links: [
+            { label: 'Books', url: 'https://books.example.com/item/123' },
+            { label: 'PDF', url: '/api/source/r1#page=4' },
+            { label: 'Bad', url: 'javascript:alert(1)' },
+          ],
+          details: [
+            { label: 'Read', value: 'Open', url: 'https://books.example.com/item/123' },
+            { label: 'Bad', value: 'XSS', url: 'javascript:alert(1)' },
+          ],
+        },
+        { id: 'r2', title: 'Cake', text: 'Cake text', sourceFile: 'demo.epub' },
+        { id: 'r3', title: 'Escape', text: 'No', sourceFile: outsidePdf },
+        { id: 'r4', title: 'Unicode', text: 'U', sourceFile: unicodePdf },
+        { id: 'r5', title: 'SymlinkSecret', text: 'S', sourceFile: 'fake.pdf' },
+      ],
+    })
+  );
+
+  const adapter = new JsonQueueAdapter({ queueFile: file, sourceRoot: booksRoot });
+  await adapter.init();
+  const items = await adapter.list();
+  assert.deepEqual(items[0].links, [
+    { label: 'Books', url: 'https://books.example.com/item/123' },
+    { label: 'PDF', url: '/api/source/r1#page=4' },
+  ]);
+
+  const details = await adapter.getDetails('r1');
+  assert.equal(details.fields[0].url, 'https://books.example.com/item/123');
+  assert.equal(details.fields[1].url, undefined);
+
+  const makeRes = () => {
+    const out = new PassThrough();
+    const chunks = [];
+    out.on('data', (c) => chunks.push(c));
+    out.headers = {};
+    out.set = (k, v) => { out.headers[k] = v; return out; };
+    out.type = (m) => { out.mime = m; return out; };
+    out.body = () => Buffer.concat(chunks);
+    return out;
+  };
+
+  const pdfRes = makeRes();
+  assert.equal(await adapter.streamSource('r1', pdfRes), true);
+  assert.equal(pdfRes.mime, 'application/pdf');
+  assert.match(pdfRes.headers['Content-Disposition'], /^inline; filename="demo\.pdf"; filename\*=UTF-8''demo\.pdf$/);
+  assert.equal(pdfRes.headers['Content-Security-Policy'], "default-src 'none'; object-src 'self'; frame-ancestors 'self'");
+
+  const epubRes = makeRes();
+  assert.equal(await adapter.streamSource('r2', epubRes), true);
+  assert.equal(epubRes.mime, 'application/epub+zip');
+  assert.match(epubRes.headers['Content-Disposition'], /^attachment; filename="demo\.epub"; filename\*=UTF-8''demo\.epub$/);
+
+  // Untrusted _doc.sourceRoot: "/" must NOT allow reading outsidePdf
+  const escRes = makeRes();
+  assert.equal(await adapter.streamSource('r3', escRes), false);
+
+  // Unicode filename uses ASCII fallback + RFC 5987 UTF-8 filename* without throwing ERR_INVALID_CHAR
+  const uniRes = makeRes();
+  assert.equal(await adapter.streamSource('r4', uniRes), true);
+  assert.match(uniRes.headers['Content-Disposition'], /^inline; filename="[\x20-\x7e]+"; filename\*=UTF-8''/);
+
+  // Symlink ending in .pdf pointing to .env must be rejected after realpath extension check
+  const symRes = makeRes();
+  assert.equal(await adapter.streamSource('r5', symRes), false);
+
+  fs.rmSync(dir, { recursive: true, force: true });
+  fs.rmSync(booksRoot, { recursive: true, force: true });
+  fs.rmSync(outsidePdf, { force: true });
+});
