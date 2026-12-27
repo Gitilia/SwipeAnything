@@ -474,7 +474,21 @@ app.get('/api/thumbnail/:itemId', async (req, res) => {
   try {
     res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
     const handled = await s.adapter.streamThumbnail(req.params.itemId, res);
-    if (!handled) res.status(404).end();
+    if (!handled && !res.headersSent) res.status(404).end();
+  } catch (err) {
+    if (!res.headersSent) res.status(400).json({ error: err.message });
+  }
+});
+
+app.get('/api/source/:itemId', async (req, res) => {
+  const s = await ensureSession().catch(() => null);
+  if (!s) return res.status(409).end();
+  if (!s.queueIds.has(req.params.itemId)) return res.status(404).end();
+  if (typeof s.adapter.streamSource !== 'function') return res.status(404).end();
+  try {
+    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+    const handled = await s.adapter.streamSource(req.params.itemId, res, req);
+    if (!handled && !res.headersSent) res.status(404).end();
   } catch (err) {
     if (!res.headersSent) res.status(400).json({ error: err.message });
   }
@@ -517,6 +531,7 @@ app.post('/api/action', (req, res) =>
     const s = await ensureSessionUnlocked().catch(() => null);
     if (!s) return res.status(409).json({ error: 'Not configured yet' });
     const { itemId, actionId } = req.body || {};
+    const note = typeof (req.body && req.body.note) === 'string' ? req.body.note.trim().slice(0, 2000) : '';
     const item = s.queue[s.index];
     if (!item || item.id !== itemId) {
       return res.status(409).json({ error: 'Item is stale, refresh the queue' });
@@ -529,11 +544,11 @@ app.post('/api/action', (req, res) =>
     }
     let record;
     try {
-      record = await s.adapter.applyAction(item, actionId);
+      record = await s.adapter.applyAction(item, actionId, note ? { note } : undefined);
     } catch (err) {
       return res.status(400).json({ error: err.message });
     }
-    s.history.push({ index: s.index, item, actionId, record: record || null });
+    s.history.push({ index: s.index, item, actionId, note: note || undefined, record: record || null });
     s.decisions[item.id] = actionId;
     s.index += 1;
     persistSession(s);
@@ -562,7 +577,9 @@ app.post('/api/undo', (req, res) =>
     }
     s.index = entry.index;
     persistSession(s);
-    res.json(await queuePayload(s));
+    const payload = await queuePayload(s);
+    if (entry.note) payload.restoredNote = entry.note;
+    res.json(payload);
   })
 );
 
