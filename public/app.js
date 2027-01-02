@@ -814,7 +814,7 @@
 
     function onPointerDown(e) {
       if (busy) return;
-      if (e.target.closest('audio, video, input, textarea, select, button, a, .preview, .split-body')) return;
+      if (e.target.closest('audio, video, input, textarea, select, button, a, .archive-listing, .split-body')) return;
       dragging = { startX: e.clientX, startY: e.clientY, dx: 0 };
       card.setPointerCapture(e.pointerId);
     }
