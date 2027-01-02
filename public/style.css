@@ -138,18 +138,83 @@ h1 {
 .progress-row {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  margin: 4px 0 12px;
+  gap: 8px;
+  margin: 6px 0 12px;
 }
 
 .stats {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
   font-size: 12.5px;
   color: var(--sub);
   font-variant-numeric: tabular-nums;
 }
 
+.stats-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.stat-pill {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--card);
+  color: var(--sub);
+  line-height: 1.35;
+}
+
+.stat-pill-value {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.stat-pill--left {
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--border));
+  background: color-mix(in srgb, var(--accent) 10%, var(--card));
+}
+
+.stat-pill--left .stat-pill-value {
+  color: var(--accent);
+}
+
+.stat-pill--keep {
+  border-color: color-mix(in srgb, var(--keep) 40%, var(--border));
+  background: color-mix(in srgb, var(--keep) 10%, var(--card));
+}
+
+.stat-pill--keep .stat-pill-value {
+  color: var(--keep);
+}
+
+.stat-pill--reject {
+  border-color: color-mix(in srgb, var(--reject) 40%, var(--border));
+  background: color-mix(in srgb, var(--reject) 10%, var(--card));
+}
+
+.stat-pill--reject .stat-pill-value {
+  color: var(--reject);
+}
+
+.stat-pill--skip {
+  border-color: color-mix(in srgb, var(--skip) 40%, var(--border));
+  background: color-mix(in srgb, var(--skip) 10%, var(--card));
+}
+
+.stat-pill--skip .stat-pill-value {
+  color: var(--skip);
+}
+
 .progress-track {
-  height: 4px;
+  height: 5px;
   background: var(--border);
   border-radius: 999px;
   overflow: hidden;
@@ -1547,3 +1612,138 @@ h1 {
   border-color: var(--accent);
   font-weight: 700;
 }
+
+.playlist-trigger {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+  color: var(--text);
+  font-weight: 600;
+}
+
+.playlist-modal-card {
+  width: min(560px, 94vw);
+  max-height: 84vh;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.playlist-player {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--accent) 7%, var(--card));
+  border: 1px solid var(--border);
+}
+.playlist-player[hidden] { display: none; }
+
+.playlist-now {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.playlist-controls {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.playlist-play-all {
+  background: var(--accent);
+  color: #06121f;
+  border-color: var(--accent);
+  font-weight: 700;
+}
+
+.playlist-player audio {
+  width: 100%;
+  height: 36px;
+}
+
+.playlist-status {
+  font-size: 13px;
+  color: var(--sub);
+}
+
+.playlist-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.playlist-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--card);
+}
+
+.playlist-row.playing {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 11%, var(--card));
+}
+
+.playlist-track-btn {
+  flex: 1;
+  min-width: 0;
+  background: transparent;
+  border: 0;
+  padding: 0;
+  text-align: left;
+  color: inherit;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.playlist-track-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.playlist-track-sub {
+  font-size: 12px;
+  color: var(--sub);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.playlist-track-dur {
+  font: 12px var(--font-mono);
+  color: var(--sub);
+  flex: none;
+}
+
+.playlist-remove {
+  flex: none;
+  background: transparent;
+  border: 1px solid var(--border);
+  color: var(--sub);
+  border-radius: 8px;
+  width: 30px;
+  height: 30px;
+  cursor: pointer;
+}
+.playlist-remove:hover {
+  color: var(--reject);
+  border-color: var(--reject);
+}
+

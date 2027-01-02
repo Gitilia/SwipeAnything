@@ -14,9 +14,24 @@
   const detailsLink = document.getElementById('detailsLink');
   const progressFillEl = document.getElementById('progressFill');
   const statsLineEl = document.getElementById('statsLine');
+  const appTitleEl = document.getElementById('appTitle');
   const sourceLabelEl = document.getElementById('sourceLabel');
   const rescanLink = document.getElementById('rescanLink');
   const emptyTrashLink = document.getElementById('emptyTrashLink');
+  const settingsLink = document.getElementById('settingsLink');
+  const playlistLink = document.getElementById('playlistLink');
+  const playlistModal = document.getElementById('playlistModal');
+  const playlistModalTitleEl = document.getElementById('playlistModalTitle');
+  const playlistNavidromeLink = document.getElementById('playlistNavidromeLink');
+  const playlistCloseBtn = document.getElementById('playlistClose');
+  const playlistPlayerEl = document.getElementById('playlistPlayer');
+  const playlistNowEl = document.getElementById('playlistNow');
+  const playlistPrevBtn = document.getElementById('playlistPrev');
+  const playlistPlayAllBtn = document.getElementById('playlistPlayAll');
+  const playlistNextBtn = document.getElementById('playlistNext');
+  const playlistAudioEl = document.getElementById('playlistAudio');
+  const playlistStatusEl = document.getElementById('playlistStatus');
+  const playlistListEl = document.getElementById('playlistList');
   const shortcutsLink = document.getElementById('shortcutsLink');
   const shortcutsModal = document.getElementById('shortcutsModal');
   const shortcutsClose = document.getElementById('shortcutsClose');
@@ -25,11 +40,76 @@
   const filterBarEl = document.getElementById('filterBar');
   const filterInputEl = document.getElementById('filterInput');
   const filterPresetsEl = document.getElementById('filterPresets');
+  const filterSubmitEl = document.getElementById('filterSubmit');
   const filterChipsEl = document.getElementById('filterChips');
   const filterClearEl = document.getElementById('filterClear');
   const noteRowEl = document.getElementById('noteRow');
   const cardNoteEl = document.getElementById('cardNote');
   let presetsKey = '';
+  let playlistTracks = [];
+  let playlistPlayingIdx = -1;
+
+  const I18N = {
+    en: {
+      details: 'Details',
+      undo: 'Undo',
+      all: 'All',
+      filter: 'Filter',
+      clear: 'Clear',
+      filterPlaceholder: 'Search title, author, category, cookbook…',
+      reviewed: 'reviewed',
+      done: 'Done',
+      left: 'Left',
+      total: 'Total',
+      loadingAudio: 'Loading audio…',
+      play: 'Play',
+      pause: 'Pause',
+      back10: '−10s',
+      fwd10: '+10s',
+      audioError: 'Could not load audio',
+      allDone: (n) => `All done. ${n} item(s) reviewed.`,
+      playlist: 'Playlist',
+      playlistEmpty: 'No songs added yet. Swipe right to add your first song.',
+      playlistLoading: 'Loading playlist…',
+      playAll: 'Play all',
+      openNavidrome: 'Open in Navidrome',
+      removeTrack: 'Remove from playlist',
+      shortcutsTitle: 'Shortcuts',
+      detailsTitle: 'Details',
+    },
+    ru: {
+      details: 'Подробнее',
+      undo: 'Назад',
+      all: 'Все',
+      filter: 'Найти',
+      clear: 'Сброс',
+      filterPlaceholder: 'Поиск по исполнителю или песне…',
+      reviewed: 'просмотрено',
+      done: 'Готово',
+      left: 'Осталось',
+      total: 'Всего',
+      loadingAudio: 'Загрузка песни…',
+      play: 'Играть',
+      pause: 'Пауза',
+      back10: '−10с',
+      fwd10: '+10с',
+      audioError: 'Не удалось загрузить песню',
+      allDone: (n) => `Готово! Просмотрено песен: ${n}.`,
+      playlist: 'Плейлист',
+      playlistEmpty: 'В плейлисте пока пусто. Смахните вправо или нажмите «Добавить».',
+      playlistLoading: 'Загрузка плейлиста…',
+      playAll: 'Слушать всё',
+      openNavidrome: 'Открыть в Navidrome',
+      removeTrack: 'Убрать из плейлиста',
+      shortcutsTitle: 'Управление',
+      detailsTitle: 'О песне',
+    },
+  };
+
+  function tr(key) {
+    const loc = state && state.ui && state.ui.locale === 'ru' ? 'ru' : 'en';
+    return I18N[loc][key] ?? I18N.en[key];
+  }
 
   const DRAG_THRESHOLD = 110;
   let state = null; // last /api/queue payload
@@ -71,6 +151,10 @@
       headers,
     });
     const body = await res.json().catch(() => ({}));
+    if (res.status === 401) {
+      window.location.href = '/login';
+      throw new Error('Authentication required');
+    }
     if (!res.ok) throw new Error(body.error || `Request failed: ${res.status}`);
     return body;
   }
@@ -99,7 +183,16 @@
         out.push({ text: v, cls: 'badge-loc' });
       } else if (key === 'chapter') {
         out.push({ text: v, cls: '' });
-      } else if (key === 'category' || key === 'format' || key === 'size' || key === 'cookbook' || key === 'yield') {
+      } else if (
+        key === 'category' ||
+        key === 'format' ||
+        key === 'size' ||
+        key === 'cookbook' ||
+        key === 'yield' ||
+        key === 'duration' ||
+        key === 'year' ||
+        key === 'decade'
+      ) {
         out.push({ text: v, cls: '' });
       } else {
         out.push({ text: `${key}: ${v}`, cls: '' });
@@ -330,7 +423,7 @@
 
         const status = document.createElement('div');
         status.className = 'audio-status';
-        status.textContent = 'Loading audio…';
+        status.textContent = tr('loadingAudio');
 
         const timeLabel = document.createElement('div');
         timeLabel.className = 'audio-time';
@@ -350,13 +443,13 @@
         btnRow.className = 'audio-btns';
         const playBtn = document.createElement('button');
         playBtn.type = 'button';
-        playBtn.textContent = 'Play';
+        playBtn.textContent = tr('play');
         const backBtn = document.createElement('button');
         backBtn.type = 'button';
-        backBtn.textContent = '−10s';
+        backBtn.textContent = tr('back10');
         const fwdBtn = document.createElement('button');
         fwdBtn.type = 'button';
-        fwdBtn.textContent = '+10s';
+        fwdBtn.textContent = tr('fwd10');
         for (const b of [backBtn, playBtn, fwdBtn]) btnRow.appendChild(b);
 
         wrap.appendChild(status);
@@ -389,7 +482,7 @@
           scrubbing = false;
         };
         const syncPlayLabel = () => {
-          playBtn.textContent = audio.paused ? 'Play' : 'Pause';
+          playBtn.textContent = audio.paused ? tr('play') : tr('pause');
         };
         const cleanupAudio = () => {
           fetchCtrl.abort();
@@ -467,7 +560,7 @@
           })
           .catch((err) => {
             if (err && err.name === 'AbortError') return;
-            status.textContent = `Could not load audio (${err.message || err})`;
+            status.textContent = `${tr('audioError')} (${err.message || err})`;
           });
         break;
       }
@@ -1044,7 +1137,7 @@
     undoBtn.setAttribute('aria-label', 'Undo, up arrow');
     const undoLabel = document.createElement('span');
     undoLabel.className = 'action-label';
-    undoLabel.textContent = 'Undo';
+    undoLabel.textContent = tr('undo');
     undoLabel.setAttribute('aria-hidden', 'true');
     const undoKey = document.createElement('span');
     undoKey.className = 'action-key';
@@ -1098,22 +1191,102 @@
     }
   }
 
+  function applyUiChrome() {
+    const ui = (state && state.ui) || {};
+    if (ui.appTitle && appTitleEl) {
+      appTitleEl.textContent = ui.appTitle;
+      document.title = ui.appTitle;
+    }
+    const locked = Boolean(ui.locked);
+    if (settingsLink) settingsLink.hidden = locked;
+    if (rescanLink) rescanLink.hidden = locked;
+    if (detailsLink) detailsLink.textContent = tr('details');
+    if (filterInputEl) filterInputEl.placeholder = tr('filterPlaceholder');
+    if (filterSubmitEl) filterSubmitEl.textContent = tr('filter');
+    if (filterClearEl) filterClearEl.textContent = tr('clear');
+    const detailsTitleEl = document.getElementById('detailsTitle');
+    if (detailsTitleEl) detailsTitleEl.textContent = tr('detailsTitle');
+    const shortcutsTitleEl = document.getElementById('shortcutsTitle');
+    if (shortcutsTitleEl) shortcutsTitleEl.textContent = tr('shortcutsTitle');
+
+    if (playlistLink) {
+      playlistLink.hidden = !ui.supportsPlaylist;
+      if (ui.supportsPlaylist) {
+        const count = Number(ui.playlistCount) || 0;
+        playlistLink.textContent = count > 0 ? `${tr('playlist')} (${count})` : tr('playlist');
+      }
+    }
+  }
+
+  function formatCount(n) {
+    const loc = state && state.ui && state.ui.locale === 'ru' ? 'ru-RU' : 'en-US';
+    return Number(n || 0).toLocaleString(loc);
+  }
+
+  function makeStatPill(label, value, variant) {
+    const pill = document.createElement('span');
+    pill.className = variant ? `stat-pill stat-pill--${variant}` : 'stat-pill';
+    const labelEl = document.createElement('span');
+    labelEl.className = 'stat-pill-label';
+    labelEl.textContent = label;
+    const valueEl = document.createElement('strong');
+    valueEl.className = 'stat-pill-value';
+    valueEl.textContent = value;
+    pill.append(labelEl, valueEl);
+    return pill;
+  }
+
   function renderStats() {
     if (!state) return;
-    const pct = state.total ? Math.round((state.reviewed / state.total) * 100) : 0;
+    applyUiChrome();
+    const ui = (state && state.ui) || {};
+    const total = Number(state.total) || 0;
+    const reviewed = Number(state.reviewed) || 0;
+    const left = Math.max(0, total - reviewed);
+    const pct = total ? Math.round((reviewed / total) * 100) : 0;
     progressFillEl.style.width = `${pct}%`;
-    progressFillEl.setAttribute('aria-valuemax', String(state.total));
-    progressFillEl.setAttribute('aria-valuenow', String(state.reviewed));
-    sourceLabelEl.textContent = state.sourceLabel || '';
+    progressFillEl.setAttribute('aria-valuemax', String(total));
+    progressFillEl.setAttribute('aria-valuenow', String(reviewed));
+
+    const rawSource = state.sourceLabel || '';
+    if (rawSource && ui.appTitle && rawSource === ui.appTitle) {
+      sourceLabelEl.textContent = ui.playlistName || '';
+    } else {
+      sourceLabelEl.textContent = rawSource;
+    }
+
+    statsLineEl.innerHTML = '';
+    const summaryGroup = document.createElement('div');
+    summaryGroup.className = 'stats-group stats-group--summary';
+    summaryGroup.append(
+      makeStatPill(tr('done'), `${formatCount(reviewed)} (${pct}%)`, 'done'),
+      makeStatPill(tr('left'), formatCount(left), 'left'),
+      makeStatPill(tr('total'), formatCount(total), 'total')
+    );
+
+    const actionsGroup = document.createElement('div');
+    actionsGroup.className = 'stats-group stats-group--actions';
+    const counts = state.counts || {};
+    const shownIds = new Set();
+    for (const action of state.actions || []) {
+      if (action.role === 'organize') continue;
+      shownIds.add(action.id);
+      const n = Number(counts[action.id]) || 0;
+      const variant = action.role === 'keep' || action.role === 'reject' || action.role === 'skip' ? action.role : '';
+      actionsGroup.append(makeStatPill(action.label || action.id, formatCount(n), variant));
+    }
     const labels = Object.fromEntries((state.actions || []).map((a) => [a.id, a.label]));
-    const countBits = Object.entries(state.counts || {})
-      .map(([id, n]) => `${labels[id] || id}: ${n}`)
-      .join(' \u00b7 ');
-    statsLineEl.textContent = `${state.reviewed}/${state.total} reviewed${countBits ? '  \u2014  ' + countBits : ''}`;
+    for (const [id, n] of Object.entries(counts)) {
+      if (shownIds.has(id) || !n) continue;
+      actionsGroup.append(makeStatPill(labels[id] || id, formatCount(n), ''));
+    }
+
+    statsLineEl.append(summaryGroup);
+    if (actionsGroup.childElementCount > 0) statsLineEl.append(actionsGroup);
 
     renderFilterBar();
 
-    if (state.trashInfo && state.trashInfo.count > 0) {
+    if (!(state.ui && state.ui.locked) && state.trashInfo && state.trashInfo.count > 0) {
       emptyTrashLink.hidden = false;
       emptyTrashLink.textContent = `Empty trash (${state.trashInfo.count})`;
     } else {
@@ -1150,7 +1323,7 @@
         const allChip = document.createElement('button');
         allChip.type = 'button';
         allChip.className = activeFilter === '' ? 'filter-chip active' : 'filter-chip';
-        allChip.textContent = 'All';
+        allChip.textContent = tr('all');
         allChip.addEventListener('click', () => applyFilter(''));
         filterChipsEl.appendChild(allChip);
 
@@ -1231,7 +1404,7 @@
       }
       const empty = document.createElement('div');
       empty.className = 'empty-state';
-      empty.appendChild(document.createTextNode(`All done. ${state.total} item(s) reviewed.`));
+      empty.appendChild(document.createTextNode(tr('allDone')(state.total)));
       const summary = document.createElement('div');
       summary.className = 'summary';
       const labels = Object.fromEntries((state.actions || []).map((a) => [a.id, a.label]));
@@ -1445,6 +1618,182 @@
     if (e.target === shortcutsModal) closeShortcuts();
   });
 
+  function pauseDeckAudio() {
+    for (const media of deckEl.querySelectorAll('audio, video')) {
+      try {
+        media.pause();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  function renderPlaylistRows() {
+    if (!playlistListEl) return;
+    playlistListEl.innerHTML = '';
+    if (!playlistTracks.length) {
+      if (playlistPlayerEl) playlistPlayerEl.hidden = true;
+      if (playlistStatusEl) playlistStatusEl.textContent = tr('playlistEmpty');
+      return;
+    }
+    if (playlistPlayerEl) playlistPlayerEl.hidden = false;
+    if (playlistStatusEl) playlistStatusEl.textContent = '';
+    playlistTracks.forEach((track, idx) => {
+      const li = document.createElement('li');
+      li.className = idx === playlistPlayingIdx ? 'playlist-row playing' : 'playlist-row';
+
+      const playRowBtn = document.createElement('button');
+      playRowBtn.type = 'button';
+      playRowBtn.className = 'playlist-track-btn';
+      const titleSpan = document.createElement('span');
+      titleSpan.className = 'playlist-track-title';
+      titleSpan.textContent = `${idx + 1}. ${track.title}`;
+      const subSpan = document.createElement('span');
+      subSpan.className = 'playlist-track-sub';
+      subSpan.textContent = [track.artist, track.album, track.year].filter(Boolean).join(' · ');
+      playRowBtn.appendChild(titleSpan);
+      if (subSpan.textContent) playRowBtn.appendChild(subSpan);
+      playRowBtn.addEventListener('click', () => playPlaylistIndex(idx));
+      li.appendChild(playRowBtn);
+
+      if (track.duration) {
+        const durSpan = document.createElement('span');
+        durSpan.className = 'playlist-track-dur';
+        durSpan.textContent = track.duration;
+        li.appendChild(durSpan);
+      }
+
+      const rmBtn = document.createElement('button');
+      rmBtn.type = 'button';
+      rmBtn.className = 'playlist-remove';
+      rmBtn.title = tr('removeTrack');
+      rmBtn.setAttribute('aria-label', `${tr('removeTrack')}: ${track.title}`);
+      rmBtn.textContent = '✕';
+      rmBtn.addEventListener('click', () => removePlaylistTrack(track.id));
+      li.appendChild(rmBtn);
+
+      playlistListEl.appendChild(li);
+    });
+  }
+
+  function playPlaylistIndex(idx) {
+    if (!playlistTracks.length || !playlistAudioEl) return;
+    if (idx < 0 || idx >= playlistTracks.length) return;
+    playlistPlayingIdx = idx;
+    const track = playlistTracks[idx];
+    if (playlistNowEl) {
+      playlistNowEl.textContent = [track.artist, track.title].filter(Boolean).join(' — ');
+    }
+    playlistAudioEl.src = `/api/preview/${encodeURIComponent(track.id)}`;
+    playlistAudioEl.play().catch(() => {});
+    renderPlaylistRows();
+  }
+
+  async function removePlaylistTrack(trackId) {
+    try {
+      const data = await api(`/api/playlist/${encodeURIComponent(trackId)}`, { method: 'DELETE' });
+      const wasPlaying = playlistTracks[playlistPlayingIdx];
+      playlistTracks = data.tracks || [];
+      if (playlistModalTitleEl) {
+        playlistModalTitleEl.textContent = `${data.name || tr('playlist')} (${playlistTracks.length})`;
+      }
+      if (state && state.ui) {
+        state.ui.playlistCount = playlistTracks.length;
+        applyUiChrome();
+      }
+      if (wasPlaying && wasPlaying.id === trackId) {
+        playlistPlayingIdx = -1;
+        if (playlistAudioEl) {
+          playlistAudioEl.pause();
+          playlistAudioEl.removeAttribute('src');
+        }
+        if (playlistNowEl) playlistNowEl.textContent = '';
+      } else if (wasPlaying) {
+        playlistPlayingIdx = playlistTracks.findIndex((t) => t.id === wasPlaying.id);
+      }
+      renderPlaylistRows();
+    } catch (err) {
+      if (playlistStatusEl) playlistStatusEl.textContent = err.message;
+    }
+  }
+
+  async function openPlaylistModal() {
+    if (!playlistModal) return;
+    pauseDeckAudio();
+    playlistModal.hidden = false;
+    playlistModal.setAttribute('aria-hidden', 'false');
+    if (playlistPlayAllBtn) playlistPlayAllBtn.textContent = tr('playAll');
+    if (playlistStatusEl) playlistStatusEl.textContent = tr('playlistLoading');
+    if (playlistListEl) playlistListEl.innerHTML = '';
+    try {
+      const data = await api('/api/playlist');
+      playlistTracks = data.tracks || [];
+      if (playlistModalTitleEl) {
+        playlistModalTitleEl.textContent = `${data.name || tr('playlist')} (${playlistTracks.length})`;
+      }
+      if (playlistNavidromeLink) {
+        if (isSafeHref(data.navidromeUrl)) {
+          playlistNavidromeLink.href = data.navidromeUrl;
+          playlistNavidromeLink.textContent = tr('openNavidrome');
+          playlistNavidromeLink.hidden = false;
+        } else {
+          playlistNavidromeLink.hidden = true;
+        }
+      }
+      if (state && state.ui) {
+        state.ui.playlistCount = playlistTracks.length;
+        applyUiChrome();
+      }
+      renderPlaylistRows();
+    } catch (err) {
+      if (playlistStatusEl) playlistStatusEl.textContent = err.message;
+    }
+  }
+
+  function closePlaylistModal() {
+    if (!playlistModal) return;
+    playlistModal.hidden = true;
+    playlistModal.setAttribute('aria-hidden', 'true');
+    if (playlistAudioEl) {
+      playlistAudioEl.pause();
+    }
+  }
+
+  if (playlistLink) playlistLink.addEventListener('click', openPlaylistModal);
+  if (playlistCloseBtn) playlistCloseBtn.addEventListener('click', closePlaylistModal);
+  if (playlistModal) {
+    playlistModal.addEventListener('click', (e) => {
+      if (e.target === playlistModal) closePlaylistModal();
+    });
+  }
+  if (playlistPlayAllBtn) {
+    playlistPlayAllBtn.addEventListener('click', () => {
+      if (!playlistTracks.length) return;
+      playPlaylistIndex(playlistPlayingIdx >= 0 ? playlistPlayingIdx : 0);
+    });
+  }
+  if (playlistPrevBtn) {
+    playlistPrevBtn.addEventListener('click', () => {
+      if (!playlistTracks.length) return;
+      const nextIdx = playlistPlayingIdx > 0 ? playlistPlayingIdx - 1 : playlistTracks.length - 1;
+      playPlaylistIndex(nextIdx);
+    });
+  }
+  if (playlistNextBtn) {
+    playlistNextBtn.addEventListener('click', () => {
+      if (!playlistTracks.length) return;
+      const nextIdx = playlistPlayingIdx + 1 < playlistTracks.length ? playlistPlayingIdx + 1 : 0;
+      playPlaylistIndex(nextIdx);
+    });
+  }
+  if (playlistAudioEl) {
+    playlistAudioEl.addEventListener('ended', () => {
+      if (playlistPlayingIdx >= 0 && playlistPlayingIdx + 1 < playlistTracks.length) {
+        playPlaylistIndex(playlistPlayingIdx + 1);
+      }
+    });
+  }
+
   detailsCloseBtn.addEventListener('click', () => closeDetailsPanel());
   detailsBackdrop.addEventListener('click', () => closeDetailsPanel());
   if (detailsLink) {
@@ -1483,6 +1832,11 @@
       toggleShortcuts();
       return;
     }
+    if (e.key === 'Escape' && playlistModal && !playlistModal.hidden) {
+      e.preventDefault();
+      closePlaylistModal();
+      return;
+    }
     if (e.key === 'Escape' && !shortcutsModal.hidden) {
       e.preventDefault();
       closeShortcuts();
@@ -1494,6 +1848,7 @@
       return;
     }
     if (!shortcutsModal.hidden) return;
+    if (playlistModal && !playlistModal.hidden) return;
     if (!state) return;
 
     if (e.key === 'ArrowUp' || ((e.key === 'z' || e.key === 'Z') && (e.metaKey || e.ctrlKey))) {

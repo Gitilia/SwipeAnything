@@ -14,8 +14,185 @@ const HOST = process.env.HOST || '127.0.0.1';
 // point at an isolated config/session file instead of the project's own.
 const CONFIG_PATH = process.env.SWIPEANYTHING_CONFIG_PATH || path.join(__dirname, 'swipeanything.config.json');
 const SESSION_PATH = process.env.SWIPEANYTHING_SESSION_PATH || path.join(__dirname, '.swipeanything-session.json');
+const LOCKED = process.env.SWIPEANYTHING_LOCKED === '1' || process.env.SWIPEANYTHING_LOCKED === 'true';
+const PASSCODE = String(process.env.SWIPEANYTHING_PASSCODE || '');
+const COOKIE_SECRET =
+  String(process.env.SWIPEANYTHING_COOKIE_SECRET || '') ||
+  (PASSCODE ? crypto.createHash('sha256').update(`swipeanything-cookie:${PASSCODE}`).digest('hex') : '');
+const DEFAULT_LOCALE = process.env.SWIPEANYTHING_LOCALE || '';
+const APP_TITLE = process.env.SWIPEANYTHING_TITLE || '';
+const AUTH_COOKIE = 'sa_auth';
+const AUTH_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+const LOGIN_MAX_FAILS = 10;
+const loginFailures = new Map();
+
+if (process.env.TRUST_PROXY === '1' || process.env.TRUST_PROXY === 'true') {
+  app.set('trust proxy', 1);
+}
 
 let boundHost = HOST;
+
+function parseCookies(headerValue) {
+  const out = {};
+  if (!headerValue) return out;
+  for (const part of String(headerValue).split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (key) out[key] = val;
+  }
+  return out;
+}
+
+function timingSafeEqualStr(a, b) {
+  const ha = crypto.createHash('sha256').update(String(a)).digest();
+  const hb = crypto.createHash('sha256').update(String(b)).digest();
+  return crypto.timingSafeEqual(ha, hb);
+}
+
+function signAuthCookie(expMs) {
+  const payload = `v1.${expMs}`;
+  const sig = crypto.createHmac('sha256', COOKIE_SECRET).update(payload).digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+function verifyAuthCookie(token) {
+  if (!token || !COOKIE_SECRET) return false;
+  const parts = String(token).split('.');
+  if (parts.length !== 3 || parts[0] !== 'v1') return false;
+  const expMs = Number(parts[1]);
+  if (!Number.isFinite(expMs) || expMs <= Date.now()) return false;
+  const expected = signAuthCookie(expMs);
+  return timingSafeEqualStr(token, expected);
+}
+
+function isAuthenticated(req) {
+  if (!PASSCODE) return true;
+  const cookies = parseCookies(req.headers.cookie);
+  return verifyAuthCookie(cookies[AUTH_COOKIE]);
+}
+
+function isSecureRequest(req) {
+  if (req.secure) return true;
+  const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  return proto === 'https';
+}
+
+function checkLoginRateLimit(ip) {
+  const now = Date.now();
+  const rec = loginFailures.get(ip);
+  if (!rec || now - rec.firstAt > LOGIN_WINDOW_MS) {
+    loginFailures.delete(ip);
+    return { allowed: true };
+  }
+  if (rec.count >= LOGIN_MAX_FAILS) {
+    return { allowed: false, retryAfterSec: Math.ceil((LOGIN_WINDOW_MS - (now - rec.firstAt)) / 1000) };
+  }
+  return { allowed: true };
+}
+
+function recordLoginFailure(ip) {
+  const now = Date.now();
+  if (loginFailures.size > 5000) loginFailures.clear();
+  const rec = loginFailures.get(ip);
+  if (!rec || now - rec.firstAt > LOGIN_WINDOW_MS) {
+    loginFailures.set(ip, { count: 1, firstAt: now });
+  } else {
+    rec.count += 1;
+  }
+}
+
+function escapeHtml(s) {
+  return String(s || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function renderLoginPage() {
+  const isRu = DEFAULT_LOCALE === 'ru';
+  const title = escapeHtml(APP_TITLE || (isRu ? 'Русские песни' : 'SwipeAnything'));
+  const heading = isRu ? 'Вход' : 'Sign in';
+  const prompt = isRu ? 'Введите код доступа, чтобы выбирать песни' : 'Enter the passcode to continue';
+  const placeholder = isRu ? 'Код доступа' : 'Passcode';
+  const button = isRu ? 'Войти' : 'Continue';
+  const errWrong = isRu ? 'Неверный код. Попробуйте ещё раз.' : 'Wrong passcode. Try again.';
+  const errRate = isRu ? 'Слишком много попыток. Подождите немного.' : 'Too many attempts. Please wait.';
+  return `<!DOCTYPE html>
+<html lang="${isRu ? 'ru' : 'en'}">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>${title}</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
+    padding: 20px; background: #141418; color: #f4f4f6;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  .card {
+    width: 100%; max-width: 380px; background: #1e1e26; border: 1px solid #2e2e3a;
+    border-radius: 18px; padding: 28px 24px; box-shadow: 0 20px 50px rgba(0,0,0,0.45);
+  }
+  h1 { margin: 0 0 6px; font-size: 24px; font-weight: 700; }
+  p { margin: 0 0 20px; color: #a7a7b6; font-size: 15px; line-height: 1.4; }
+  input {
+    width: 100%; padding: 14px 16px; border-radius: 12px; border: 1px solid #3a3a4a;
+    background: #131319; color: #fff; font-size: 18px; outline: none; margin-bottom: 14px;
+  }
+  input:focus { border-color: #6ee7b7; }
+  button {
+    width: 100%; padding: 14px 18px; border-radius: 12px; border: 0;
+    background: #10b981; color: #052e1c; font-size: 17px; font-weight: 700; cursor: pointer;
+  }
+  button:disabled { opacity: 0.6; cursor: default; }
+  .err { margin-top: 12px; color: #fca5a5; font-size: 14px; min-height: 20px; }
+</style>
+</head>
+<body>
+  <form class="card" id="loginForm">
+    <h1>${title}</h1>
+    <p>${prompt}</p>
+    <input id="code" type="password" inputmode="text" autocomplete="current-password" placeholder="${placeholder}" aria-label="${heading}" required autofocus>
+    <button type="submit" id="submitBtn">${button}</button>
+    <div class="err" id="err" role="alert"></div>
+  </form>
+  <script>
+    const form = document.getElementById('loginForm');
+    const code = document.getElementById('code');
+    const err = document.getElementById('err');
+    const btn = document.getElementById('submitBtn');
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      err.textContent = '';
+      btn.disabled = true;
+      try {
+        const res = await fetch('/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'SwipeAnything' },
+          body: JSON.stringify({ passcode: code.value }),
+        });
+        if (res.ok) {
+          window.location.href = '/';
+          return;
+        }
+        err.textContent = res.status === 429 ? ${JSON.stringify(errRate)} : ${JSON.stringify(errWrong)};
+        code.select();
+      } catch {
+        err.textContent = ${JSON.stringify(errWrong)};
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>`;
+}
 
 function isLoopbackHost(host) {
   const h = String(host || '').toLowerCase();
@@ -77,6 +254,73 @@ app.use('/api', (req, res, next) => {
 });
 
 app.use(express.json());
+
+// Public health endpoint for uptime checks (does not leak queue/library data).
+app.get('/api/health', (req, res) => {
+  res.json({ ok: true });
+});
+
+// Passcode login/logout routes (active when SWIPEANYTHING_PASSCODE is set).
+app.get('/login', (req, res) => {
+  if (!PASSCODE || isAuthenticated(req)) return res.redirect('/');
+  res.setHeader('Cache-Control', 'no-store');
+  res.type('text/html; charset=utf-8').send(renderLoginPage());
+});
+
+app.post('/api/auth/login', (req, res) => {
+  if (!PASSCODE) return res.json({ ok: true });
+  const ip = req.ip || (req.socket && req.socket.remoteAddress) || 'unknown';
+  const rl = checkLoginRateLimit(ip);
+  if (!rl.allowed) {
+    res.setHeader('Retry-After', String(rl.retryAfterSec));
+    return res.status(429).json({ error: 'Too many attempts, please wait' });
+  }
+  const supplied = String((req.body && req.body.passcode) || '');
+  if (!supplied || !timingSafeEqualStr(supplied, PASSCODE)) {
+    recordLoginFailure(ip);
+    return res.status(401).json({ error: 'Invalid passcode' });
+  }
+  loginFailures.delete(ip);
+  const expMs = Date.now() + AUTH_TTL_MS;
+  const token = signAuthCookie(expMs);
+  const attrs = [
+    `${AUTH_COOKIE}=${token}`,
+    'Path=/',
+    'HttpOnly',
+    'SameSite=Lax',
+    `Max-Age=${Math.floor(AUTH_TTL_MS / 1000)}`,
+  ];
+  if (isSecureRequest(req)) attrs.push('Secure');
+  res.setHeader('Set-Cookie', attrs.join('; '));
+  res.json({ ok: true });
+});
+
+app.post('/api/auth/logout', (req, res) => {
+  const attrs = [`${AUTH_COOKIE}=`, 'Path=/', 'HttpOnly', 'SameSite=Lax', 'Max-Age=0'];
+  if (isSecureRequest(req)) attrs.push('Secure');
+  res.setHeader('Set-Cookie', attrs.join('; '));
+  res.json({ ok: true });
+});
+
+// Enforce passcode gate on all remaining routes when SWIPEANYTHING_PASSCODE is set.
+app.use((req, res, next) => {
+  if (!PASSCODE) return next();
+  if (req.path === '/style.css' || req.path === '/favicon.ico') return next();
+  if (isAuthenticated(req)) return next();
+  if (req.path.startsWith('/api/')) {
+    return res.status(401).json({ error: 'Authentication required' });
+  }
+  return res.redirect('/login');
+});
+
+// Block settings page when running in locked/kiosk mode.
+app.use((req, res, next) => {
+  if (LOCKED && (req.path === '/settings.html' || req.path === '/settings.js')) {
+    return res.status(403).type('text/plain').send('Settings disabled in locked mode');
+  }
+  next();
+});
+
 app.use(express.static(path.join(__dirname, 'public')));
 
 /** @type {{ adapterId: string, adapter: import('./adapters/base').Adapter, queue: any[], queueIds: Set<string>, index: number, history: any[], decisions: Record<string, string>, configSignature: string, sessionKey: string } | null} */
@@ -364,6 +608,13 @@ async function queuePayload(s) {
     if (actionId) counts[actionId] = (counts[actionId] || 0) + 1;
   }
   const trashInfo = await s.adapter.describeTrash().catch(() => null);
+  const adapterUi = typeof s.adapter.uiHints === 'function' ? s.adapter.uiHints() : {};
+  const ui = {
+    ...adapterUi,
+    ...(LOCKED ? { locked: true } : {}),
+    ...(DEFAULT_LOCALE && !adapterUi.locale ? { locale: DEFAULT_LOCALE } : {}),
+    ...(APP_TITLE ? { appTitle: APP_TITLE } : {}),
+  };
   return {
     adapterId: s.adapterId,
     sourceLabel: s.adapter.describeSource(),
@@ -375,20 +626,23 @@ async function queuePayload(s) {
     upcoming: remaining.slice(1, 4),
     canUndo: s.history.length > 0,
     trashInfo,
-    ui: typeof s.adapter.uiHints === 'function' ? s.adapter.uiHints() : {},
+    ui,
   };
 }
 
 app.get('/api/adapters', (req, res) => {
+  if (LOCKED) return res.status(403).json({ error: 'Settings disabled in locked mode' });
   res.json(listAdapters());
 });
 
 app.get('/api/config', (req, res) => {
+  if (LOCKED) return res.status(403).json({ error: 'Settings disabled in locked mode' });
   res.json(redactConfigForClient(loadConfig()));
 });
 
 app.post('/api/config', (req, res) =>
   withSessionLock(async () => {
+    if (LOCKED) return res.status(403).json({ error: 'Settings disabled in locked mode' });
     const { adapter, settings } = req.body || {};
     const AdapterClass = getAdapter(adapter);
     if (!AdapterClass) {
@@ -406,6 +660,7 @@ app.post('/api/config', (req, res) =>
 );
 
 app.post('/api/browse-folder', (req, res) => {
+  if (LOCKED) return res.status(403).json({ error: 'Disabled in locked mode' });
   if (process.platform !== 'darwin') {
     return res.status(501).json({ error: 'Native folder picker is only available on macOS. Enter the path manually.' });
   }
@@ -428,6 +683,7 @@ app.get('/api/queue', async (req, res) => {
 
 app.post('/api/rescan', (req, res) =>
   withSessionLock(async () => {
+    if (LOCKED) return res.status(403).json({ error: 'Rescan disabled in locked mode' });
     const config = loadConfig();
     if (!config) return res.status(409).json({ error: 'Not configured yet' });
     try {
@@ -447,8 +703,37 @@ app.post('/api/filter', (req, res) =>
     const next = { ...config, settings: { ...(config.settings || {}), filter: String((req.body || {}).filter || '') } };
     try {
       const s = await startSession(next);
-      saveConfig(next);
+      if (!LOCKED) saveConfig(next);
       res.json(await queuePayload(s));
+    } catch (err) {
+      res.status(400).json({ error: err.message });
+    }
+  })
+);
+
+app.get('/api/playlist', async (req, res) => {
+  const s = await ensureSession().catch(() => null);
+  if (!s) return res.status(409).json({ error: 'Not configured yet' });
+  if (typeof s.adapter.getPlaylist !== 'function') {
+    return res.status(501).json({ error: 'Playlist view not supported by this adapter' });
+  }
+  try {
+    res.json(await s.adapter.getPlaylist());
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.delete('/api/playlist/:itemId', (req, res) =>
+  withSessionLock(async () => {
+    const s = await ensureSessionUnlocked().catch(() => null);
+    if (!s) return res.status(409).json({ error: 'Not configured yet' });
+    if (typeof s.adapter.removeFromPlaylist !== 'function') {
+      return res.status(501).json({ error: 'Playlist removal not supported by this adapter' });
+    }
+    try {
+      await s.adapter.removeFromPlaylist(req.params.itemId);
+      res.json(await s.adapter.getPlaylist());
     } catch (err) {
       res.status(400).json({ error: err.message });
     }
@@ -458,7 +743,10 @@ app.post('/api/filter', (req, res) =>
 app.get('/api/preview/:itemId', async (req, res) => {
   const s = await ensureSession().catch(() => null);
   if (!s) return res.status(409).end();
-  if (!s.queueIds.has(req.params.itemId)) return res.status(404).end();
+  const allowed =
+    s.queueIds.has(req.params.itemId) ||
+    (typeof s.adapter.hasTrack === 'function' && s.adapter.hasTrack(req.params.itemId));
+  if (!allowed) return res.status(404).end();
   try {
     const handled = await s.adapter.streamPreview(req.params.itemId, res, req);
     if (!handled) res.status(404).end();
@@ -511,6 +799,7 @@ app.get('/api/details/:itemId', async (req, res) => {
 });
 
 app.post('/api/reveal/:itemId', async (req, res) => {
+  if (LOCKED) return res.status(403).json({ error: 'Disabled in locked mode' });
   const s = await ensureSession().catch(() => null);
   if (!s) return res.status(409).json({ error: 'Not configured yet' });
   if (!s.queueIds.has(req.params.itemId)) return res.status(404).json({ error: 'Item not found in current queue' });
@@ -585,6 +874,7 @@ app.post('/api/undo', (req, res) =>
 
 app.post('/api/empty-trash', (req, res) =>
   withSessionLock(async () => {
+    if (LOCKED) return res.status(403).json({ error: 'Disabled in locked mode' });
     const s = await ensureSessionUnlocked().catch(() => null);
     if (!s) return res.status(409).json({ error: 'Not configured yet' });
     try {
